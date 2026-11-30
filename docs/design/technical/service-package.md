@@ -80,6 +80,8 @@ local directory 和 HTTPS Git source 会按 `--build=auto|always|never` 决定�
 
 客户端上传的目录和 `npm:` local directory 在 daemon staging 中按 local directory 规则处理，可以按 build policy 构建并最终保存为 `npm pack` 产物。客户端上传的 `.tgz` / `.tar.gz` / `.zip` 按 local archive 规则处理，视为已发布 artifact，不重新构建；对上传 archive 使用 `--build=always` 会失败。
 
+解压 zip 时，entry 在 external attributes 高 16 位记录的 Unix 权限位随文件落地，不依赖 `version made by` 标注的 creator host，并与 tar 一样受进程 umask 影响。只有 owner 可读的记录值会被采用：文件按记录值落地；目录在此基础上补齐 owner `rwx`，因为导入要在目录内创建子条目。没有可用记录值时，文件按 `0644` 创建（带 MS-DOS 只读属性时 `0444`），目录按 `0755` 创建。目录的记录值只在该目录条目先于其子条目出现时生效。
+
 上传来源写入 SQLite 的 `package_source` 时使用 `client-upload:<basename>`，可附加 `//service-root` 或 recursive import 发现到的 service root，例如 `client-upload:platform-services//gitlab-wrapper`。OctoBus 不把客户端绝对路径或 daemon 上传临时路径写入 SQLite、admin API 响应或 CLI 输出。
 
 OctoBus 对 package artifact 计算 sha256，并把 hash 写入 SQLite。
@@ -170,7 +172,7 @@ recursive 模式不接受用户指定 service id，导入的 service id 来自�
 - `schema` 必须等于 `chaitin.octobus.service.v1`。
 - `name` 是 package 内声明的 service package 名称，不要求等于 npm package name。单 service import 时，OctoBus service id 仍由 `octobus service import SERVICE SOURCE` 的 `SERVICE` 位置参数指定；recursive import 时，导入的 service id 来自各自 `service.json.name`。多 `bin` package 中，`name` 必须匹配根 `package.json bin` object 的 key。
 - `displayName` 和 `description` 是可选展示信息。
-- `runtime.mode` 可选，支持 `long-running` 和 `on-demand`，缺省等价于 `long-running`。
+- `runtime.mode` 可选，支持 `long-running`、`on-demand` 和 `scale-to-zero`，缺省等价于 `long-running`。
 - `proto.roots` 是 proto import root 列表。
 - `proto.files` 是入口 proto 文件列表。
 - `configSchema` 是可选 JSON Schema 文件路径，用于校验 instance config。
@@ -182,6 +184,9 @@ recursive 模式不接受用户指定 service id，导入的 service id 来自�
 - `long-running` service 的 instance 创建或启动后会拉起常驻 Node.js gRPC 子进程；daemon 重启时会恢复 `enabled=true` 的 long-running instances。
 - `on-demand` service 的 instance 不预启动、不保存 PID 或监听地址；请求到达时，OctoBus 为该请求启动一次短生命周期 `invoke` 子进程。
 - `on-demand` instance 会保持 enabled/running 的逻辑状态，但不支持 `start`、`stop`、`restart` 或带 `--restart` 的配置/密钥更新。
+- `scale-to-zero` service 的 instance 不预启动：首次请求拉起常驻 serve 子进程，空闲超过 `OCTOBUS_SCALE_TO_ZERO_IDLE_TTL`（默认 15m）后停回冷态（enabled/stopped、无 PID）；暖池上限由 `OCTOBUS_SCALE_TO_ZERO_MAX_INSTANCES`（默认 32）按 LRU 控制。支持显式 `start`/`stop`：`stop` 停用自动热身（enabled=false），需再次 `start`。daemon 重启后 scale-to-zero 实例回到冷态，不随启动拉起。
+- instance 可以覆盖 Service 的 `runtime.mode`：创建时传 `runtime_mode`，或通过 `PATCH /admin/v1/instances/{id}` 修改；空值表示继承。覆盖为 `on-demand` 时，切换会先停掉常驻进程再进入逻辑 running；覆盖为 `scale-to-zero` 时落冷态（enabled/stopped、无 PID），不主动拉起，已有暖进程则原地重载；切回 `long-running` 时按 enabled 状态重新启动。daemon 重启恢复按有效模式判断，不会拉起按需实例。
+- 覆盖为 `on-demand` 要求包本身实现 `--runtime invoke`（SDK 的 `runServiceMain` 同时支持 serve 和 invoke）；OctoBus 无法在导入时静态验证这一点。
 
 校验规则：
 
@@ -451,7 +456,7 @@ local directory、客户端上传目录和 HTTPS Git source 若声明了 `file:`
 npm install @chaitin-ai/octobus-sdk
 ```
 
-SDK 发布由 `sdk-v<version>` tag push 构建触发，tag 版本必须和 `sdk/package.json.version` 完全一致。发布 job 使用 GitHub secret `NPM_TOKEN` 认证到 npmjs。
+SDK 发布由 `sdk-v<version>` tag push 构建触发，tag 版本必须和 `sdk/package.json.version` 完全一致。发布 job 通过 npm trusted publishing（GitHub OIDC）认证到 npmjs，不使用 npm token secret。
 
 SDK 发布要求：
 
@@ -560,6 +565,8 @@ grpc.health.v1.Health/Check service=""
 ```
 
 OctoBus 会把 protobuf wire-format 请求写入 stdin，期望 stdout 只输出 protobuf wire-format 响应。on-demand 和 long-running 使用同一个 package artifact、runtime dir、node entry、config、secret 和 descriptor。`@chaitin-ai/octobus-sdk` 的 `runServiceMain(service)` 未带 `--runtime` 时进入业务 CLI；带 `--runtime` 时才解析 `serve`、`invoke`、`dev`、`inspect`、`client-stub` 和 `client-package` 等 runtime/tooling 命令。
+
+单次调用超时、单次输出上限和全局并发默认分别为 30 秒、8 MiB、32；可用 `--on-demand-timeout`、`--on-demand-max-output`、`--on-demand-concurrency` 或对应的 `OCTOBUS_ONDEMAND_*` 环境变量调整。
 
 ## Inspect 协议
 

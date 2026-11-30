@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -58,11 +59,31 @@ func newServeCommand(addr *string) *cobra.Command {
 	var dataDir string
 	var dev bool
 	var runtimeHardening string
+	var httpHeaderForward []string
+	var onDemandTimeoutText string
+	var onDemandMaxOutputText string
+	var onDemandConcurrency int
+	var stzIdleTTLText string
+	var scaleToZeroMaxInstances int
+	var stzIdleTTLSet bool
+	var scaleToZeroMaxSet bool
+	var reconcileIntervalText string
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the Octobus daemon",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			forwardSource := "--http-header-forward"
+			if !cmd.Flags().Changed("http-header-forward") {
+				forwardSource = "OCTOBUS_HTTP_HEADER_FORWARD"
+				if value := os.Getenv(forwardSource); value != "" {
+					httpHeaderForward = strings.Split(value, ",")
+				}
+			}
+			headerForwards, err := protocol.ParseHTTPHeaderForwards(httpHeaderForward)
+			if err != nil {
+				return fmt.Errorf("%s: %w", forwardSource, err)
+			}
 			source := "--runtime-hardening"
 			if !cmd.Flags().Changed("runtime-hardening") {
 				runtimeHardening = os.Getenv("OCTOBUS_RUNTIME_HARDENING")
@@ -72,24 +93,160 @@ func newServeCommand(addr *string) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("%s: %w", source, err)
 			}
-			return serve(serveOptions{dataDir: dataDir, addr: *addr, dev: dev, runtimeHardening: level})
+			if !cmd.Flags().Changed("on-demand-timeout") {
+				onDemandTimeoutText = os.Getenv("OCTOBUS_ONDEMAND_TIMEOUT")
+			}
+			if !cmd.Flags().Changed("on-demand-max-output") {
+				onDemandMaxOutputText = os.Getenv("OCTOBUS_ONDEMAND_MAX_OUTPUT")
+			}
+			if !cmd.Flags().Changed("on-demand-concurrency") {
+				if v := os.Getenv("OCTOBUS_ONDEMAND_CONCURRENCY"); v != "" {
+					parsed, parseErr := strconv.Atoi(v)
+					if parseErr != nil {
+						return fmt.Errorf("OCTOBUS_ONDEMAND_CONCURRENCY: %w", parseErr)
+					}
+					onDemandConcurrency = parsed
+				}
+			}
+			if !cmd.Flags().Changed("scale-to-zero-idle-ttl") {
+				stzIdleTTLText = os.Getenv("OCTOBUS_SCALE_TO_ZERO_IDLE_TTL")
+			}
+			stzIdleTTLSet = strings.TrimSpace(stzIdleTTLText) != ""
+			if !cmd.Flags().Changed("scale-to-zero-max-instances") {
+				if v := os.Getenv("OCTOBUS_SCALE_TO_ZERO_MAX_INSTANCES"); v != "" {
+					parsed, parseErr := strconv.Atoi(v)
+					if parseErr != nil {
+						return fmt.Errorf("OCTOBUS_SCALE_TO_ZERO_MAX_INSTANCES: %w", parseErr)
+					}
+					if parsed < 0 {
+						return fmt.Errorf("OCTOBUS_SCALE_TO_ZERO_MAX_INSTANCES must not be negative")
+					}
+					scaleToZeroMaxInstances = parsed
+					scaleToZeroMaxSet = true
+				}
+			} else {
+				if scaleToZeroMaxInstances < 0 {
+					return fmt.Errorf("scale-to-zero-max-instances must not be negative")
+				}
+				scaleToZeroMaxSet = true
+			}
+			if !cmd.Flags().Changed("reconcile-interval") {
+				reconcileIntervalText = os.Getenv("OCTOBUS_RECONCILE_INTERVAL")
+			}
+			onDemandTimeout, err := parseOptionalDuration("on-demand-timeout", onDemandTimeoutText)
+			if err != nil {
+				return err
+			}
+			onDemandMaxOutput, err := parseOptionalBytes("on-demand-max-output", onDemandMaxOutputText)
+			if err != nil {
+				return err
+			}
+			stzIdleTTL, err := parseOptionalDurationAllowZero("scale-to-zero-idle-ttl", stzIdleTTLText)
+			if err != nil {
+				return err
+			}
+			reconcileInterval, err := parseOptionalDuration("reconcile-interval", reconcileIntervalText)
+			if err != nil {
+				return err
+			}
+			return serve(serveOptions{
+				dataDir:                 dataDir,
+				addr:                    *addr,
+				dev:                     dev,
+				runtimeHardening:        level,
+				httpHeaderForwards:      headerForwards,
+				onDemandTimeout:         onDemandTimeout,
+				onDemandMaxOutputBytes:  onDemandMaxOutput,
+				onDemandConcurrency:     onDemandConcurrency,
+				stzIdleTTL:              stzIdleTTL,
+				stzIdleTTLSet:           stzIdleTTLSet,
+				scaleToZeroMaxInstances: scaleToZeroMaxInstances,
+				scaleToZeroMaxSet:       scaleToZeroMaxSet,
+				reconcileInterval:       reconcileInterval,
+			})
 		},
 	}
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultDataDir(), "octobus data directory")
+	cmd.Flags().StringSliceVar(&httpHeaderForward, "http-header-forward", nil, "copy HTTP headers to service metadata: SOURCE=x-octobus-ext-NAME (repeatable or comma-separated; env OCTOBUS_HTTP_HEADER_FORWARD; forwarding only, no authentication)")
 	cmd.Flags().BoolVar(&dev, "dev", false, "seed a fixed development admin token when none exists; requires a loopback listen address (not for production)")
 	cmd.Flags().StringVar(&runtimeHardening, "runtime-hardening", string(hardening.LevelOff), "restrictions applied to service runtimes: off, or node for an environment allowlist plus the Node.js permission model (requires Node.js 22.13+, 23.5+, or 24+; env OCTOBUS_RUNTIME_HARDENING)")
+	cmd.Flags().StringVar(&onDemandTimeoutText, "on-demand-timeout", "", "per-invocation timeout for on-demand runtimes (default 30s; env OCTOBUS_ONDEMAND_TIMEOUT)")
+	cmd.Flags().StringVar(&onDemandMaxOutputText, "on-demand-max-output", "", "stdout/stderr byte limit for one on-demand invocation (default 8388608; env OCTOBUS_ONDEMAND_MAX_OUTPUT)")
+	cmd.Flags().IntVar(&onDemandConcurrency, "on-demand-concurrency", 0, "maximum concurrent on-demand processes (default 32; env OCTOBUS_ONDEMAND_CONCURRENCY)")
+	cmd.Flags().StringVar(&stzIdleTTLText, "scale-to-zero-idle-ttl", "", "idle duration before a warm scale-to-zero instance is parked (default 15m; 0s disables idle parking; env OCTOBUS_SCALE_TO_ZERO_IDLE_TTL)")
+	cmd.Flags().IntVar(&scaleToZeroMaxInstances, "scale-to-zero-max-instances", -1, "maximum warm scale-to-zero instances before LRU eviction (default 32; 0 disables the cap; env OCTOBUS_SCALE_TO_ZERO_MAX_INSTANCES)")
+	cmd.Flags().StringVar(&reconcileIntervalText, "reconcile-interval", "", "period between runtime process reconciliation passes (default 5m; env OCTOBUS_RECONCILE_INTERVAL)")
 	return cmd
 }
 
 type serveOptions struct {
-	dataDir          string
-	addr             string
-	dev              bool
-	runtimeHardening hardening.Level
-	checkNode        func(context.Context) (hardening.Node, error)
-	stderr           io.Writer
-	logger           *slog.Logger
-	startupInventory func(context.Context, *slog.Logger, *store.Store) error
+	dataDir            string
+	addr               string
+	dev                bool
+	runtimeHardening   hardening.Level
+	httpHeaderForwards protocol.HTTPHeaderForwards
+	// Zero values keep the on-demand defaults.
+	onDemandTimeout        time.Duration
+	onDemandMaxOutputBytes int64
+	onDemandConcurrency    int
+	// An unset scale-to-zero pair keeps the defaults; an explicit zero
+	// disables the idle park (0s) or the warm-pool cap (0). reconcileInterval
+	// zero keeps its default.
+	stzIdleTTL              time.Duration
+	stzIdleTTLSet           bool
+	scaleToZeroMaxInstances int
+	scaleToZeroMaxSet       bool
+	reconcileInterval       time.Duration
+	checkNode               func(context.Context) (hardening.Node, error)
+	stderr                  io.Writer
+	logger                  *slog.Logger
+	startupInventory        func(context.Context, *slog.Logger, *store.Store) error
+}
+
+func parseOptionalDuration(name, value string) (time.Duration, error) {
+	if strings.TrimSpace(value) == "" {
+		return 0, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", name, err)
+	}
+	if parsed <= 0 {
+		return 0, fmt.Errorf("%s must be positive", name)
+	}
+	return parsed, nil
+}
+
+// parseOptionalDurationAllowZero additionally accepts an explicit zero, which
+// for scale-to-zero settings means "disable": a 0s TTL disables idle parking
+// and a 0-instance cap disables LRU eviction. An empty value still means "use
+// the default".
+func parseOptionalDurationAllowZero(name, value string) (time.Duration, error) {
+	if strings.TrimSpace(value) == "" {
+		return 0, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", name, err)
+	}
+	if parsed < 0 {
+		return 0, fmt.Errorf("%s must not be negative", name)
+	}
+	return parsed, nil
+}
+
+func parseOptionalBytes(name, value string) (int64, error) {
+	if strings.TrimSpace(value) == "" {
+		return 0, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", name, err)
+	}
+	if parsed <= 0 {
+		return 0, fmt.Errorf("%s must be positive", name)
+	}
+	return parsed, nil
 }
 
 const (
@@ -125,6 +282,9 @@ func serve(opts serveOptions) error {
 		return fmt.Errorf("resolve data dir: %w", err)
 	}
 	logger.Info("daemon_starting", "addr", opts.addr, "data_dir", dataDir, "runtime_hardening", string(opts.runtimeHardening))
+	if sources := opts.httpHeaderForwards.CredentialSources(); len(sources) > 0 {
+		logger.Warn("http_header_forward_credentials", "sources", strings.Join(sources, ","), "detail", "forwarded values are visible to the service package; do not forward admin or capset credentials to untrusted packages")
+	}
 	var runtimeNode hardening.Node
 	var runtimeRulesPath string
 	if opts.runtimeHardening == hardening.LevelNode {
@@ -166,13 +326,26 @@ func serve(opts serveOptions) error {
 		return fmt.Errorf("open access log: %w", err)
 	}
 	defer accessLogger.Close()
-	gateway := &protocol.Gateway{Store: st, DataDir: dataDir, AccessLogger: accessLogger, Logger: logger, RuntimeHardening: opts.runtimeHardening, RuntimeNode: runtimeNode, RuntimeRulesPath: runtimeRulesPath}
+	gateway := &protocol.Gateway{
+		Store:                  st,
+		HTTPHeaderForwards:     opts.httpHeaderForwards,
+		DataDir:                dataDir,
+		AccessLogger:           accessLogger,
+		Logger:                 logger,
+		RuntimeHardening:       opts.runtimeHardening,
+		RuntimeNode:            runtimeNode,
+		RuntimeRulesPath:       runtimeRulesPath,
+		OnDemandTimeout:        opts.onDemandTimeout,
+		OnDemandMaxOutputBytes: opts.onDemandMaxOutputBytes,
+		OnDemandConcurrency:    opts.onDemandConcurrency,
+	}
 	sup := supervisor.New(dataDir, st)
 	sup.Logger = logger
 	sup.RuntimeHardening = opts.runtimeHardening
 	sup.RuntimeNode = runtimeNode
 	sup.RuntimeRulesPath = runtimeRulesPath
 	sup.OnInstanceChanged = gateway.InvalidateInstance
+	gateway.ScaleToZeroWarmer = sup
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals(opts.runtimeHardening, signal.Ignored(syscall.SIGHUP))...)
 	defer stop()
 	// Take the port before touching the data dir. The startup steps below are
@@ -197,6 +370,18 @@ func serve(opts serveOptions) error {
 	}
 	logger.Info("recover_enabled_started")
 	recovered, err := sup.RecoverEnabled(ctx)
+	// The scale-to-zero loop owns idle parking and LRU eviction; the reconcile loop is
+	// the leak backstop. Both stop with the supervisor's lifecycle context.
+	stzIdleTTL := supervisor.DefaultScaleToZeroIdleTTL
+	if opts.stzIdleTTLSet {
+		stzIdleTTL = opts.stzIdleTTL
+	}
+	maxWarm := supervisor.DefaultScaleToZeroMaxInstances
+	if opts.scaleToZeroMaxSet {
+		maxWarm = opts.scaleToZeroMaxInstances
+	}
+	sup.StartScaleToZeroLoop(ctx, stzIdleTTL, maxWarm)
+	sup.StartReconcileLoop(ctx, reconcileIntervalOrDefault(opts.reconcileInterval))
 	supervisorShutdownNeeded := true
 	shutdownSupervisorOnce := func() {
 		if !supervisorShutdownNeeded {
@@ -210,6 +395,13 @@ func serve(opts serveOptions) error {
 		logger.Warn("recover_enabled_failed", "error", err)
 	}
 	logger.Info("recover_enabled_done", "count", recovered)
+	// Shared runtime trees are published per distinct content, so superseded
+	// ones accumulate for the life of the daemon unless reclaimed.
+	if removed, err := (&packageimport.Importer{DataDir: dataDir}).SweepOrphanedTrees(ctx, time.Now(), packageimport.OrphanTreeMinAge); err != nil {
+		logger.Warn("sweep_orphaned_trees_failed", "error", err)
+	} else if len(removed) > 0 {
+		logger.Info("sweep_orphaned_trees_done", "count", len(removed))
+	}
 	startupInventory := logStartupInventory
 	if opts.startupInventory != nil {
 		startupInventory = opts.startupInventory
@@ -262,6 +454,13 @@ func shutdownSupervisor(logger *slog.Logger, sup *supervisor.Supervisor) {
 	if err := sup.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("daemon_supervisor_shutdown_failed", "error", err)
 	}
+}
+
+func reconcileIntervalOrDefault(v time.Duration) time.Duration {
+	if v > 0 {
+		return v
+	}
+	return supervisor.DefaultReconcileInterval
 }
 
 func initializeAdminAuth(ctx context.Context, st *store.Store, opts adminAuthOptions) error {

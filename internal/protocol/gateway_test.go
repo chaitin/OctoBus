@@ -1038,6 +1038,33 @@ cat
 	}
 }
 
+func TestGatewayOnDemandUsesConfiguredTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture is unix-only")
+	}
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, item, reqRaw, _ := seedOnDemandGateway(t, dataDir)
+	defer st.Close()
+	item.Service.ServiceRoot = "services/echo"
+	writeOnDemandEntry(t, dataDir, "echo", item.Service.ServiceRoot, `#!/bin/sh
+exec sleep 5
+`)
+	gateway := &Gateway{Store: st, DataDir: dataDir, OnDemandTimeout: 100 * time.Millisecond}
+	grpcCtx := metadata.NewIncomingContext(ctx, metadata.Pairs(
+		"x-octobus-capset", "dev",
+		"x-octobus-instance", "echo-test",
+	))
+	start := time.Now()
+	_, err := gateway.invokeRaw(grpcCtx, item, reqRaw)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("code=%v err=%v", status.Code(err), err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("configured timeout was not applied: %s", elapsed)
+	}
+}
+
 func TestGatewayOnDemandConcurrentRequestsUseIndependentMetadataFiles(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture is unix-only")
@@ -1142,8 +1169,10 @@ echo 'OCTOBUS_ERROR:{"code":"INVALID_ARGUMENT","message":"bad"}' >&2
 echo 'trailing log' >&2
 exit 9
 `)
-	if _, err := gateway.invokeRaw(grpcCtx, item, reqRaw); status.Code(err) != codes.Internal {
+	if _, err := gateway.invokeRaw(grpcCtx, item, reqRaw); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("trailing stderr after OCTOBUS_ERROR code=%v err=%v", status.Code(err), err)
+	} else if strings.Contains(status.Convert(err).Message(), "trailing log") {
+		t.Fatalf("trailing stderr leaked to the caller: %v", err)
 	}
 
 	writeOnDemandEntry(t, dataDir, "echo", item.Service.ServiceRoot, `#!/bin/sh
@@ -2910,4 +2939,274 @@ func (c dynamicProtoJSONCodec) Unmarshal(data []byte, v any) error {
 		msg = dynamic
 	}
 	return protojson.Unmarshal(data, msg)
+}
+
+// countingWarmer is a ScaleToZeroWarmer that only counts release calls; the
+// tests that use it point the row at an already-running backend.
+type countingWarmer struct {
+	releases atomic.Int64
+}
+
+func (w *countingWarmer) EnsureStarted(context.Context, string) (func(), error) {
+	return func() { w.releases.Add(1) }, nil
+}
+
+func (w *countingWarmer) TouchInstance(string) {}
+
+// failingFrontStream is a server-side stream whose SendMsg always fails: the
+// shape of a client that hangs up mid-stream.
+type failingFrontStream struct {
+	grpc.ServerStream
+	ctx context.Context
+	req []byte
+}
+
+func (s *failingFrontStream) Context() context.Context { return s.ctx }
+
+func (s *failingFrontStream) RecvMsg(m any) error {
+	*(m.(*rawFrame)) = *newRawFrame(s.req)
+	return nil
+}
+
+func (s *failingFrontStream) SendMsg(any) error { return errors.New("front stream closed") }
+
+func TestReleaseStreamIsIdempotent(t *testing.T) {
+	released := 0
+	stream := &warmStream{release: func() { released++ }}
+	releaseStream(stream)
+	releaseStream(stream)
+	if released != 1 {
+		t.Fatalf("release calls = %d, want 1", released)
+	}
+	releaseStream(nil) // a non-warm stream must not panic
+}
+
+// TestGRPCProxyReleasesRefWhenFrontStreamFails pins the scale-to-zero ref
+// lifetime: a proxy that returns because the caller went away must still drop
+// the ref, or the instance can never be idle-parked again.
+func TestGRPCProxyReleasesRefWhenFrontStreamFails(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(filepath.Join(dataDir, "octobus.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	compiled := compileFixture(t, dataDir)
+	files, err := protodesc.NewFiles(compiled.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqAny, err := files.FindDescriptorByName("echo.v1.EchoRequest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAny, err := files.FindDescriptorByName("echo.v1.EchoResponse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqDesc := reqAny.(protoreflect.MessageDescriptor)
+	respDesc := respAny.(protoreflect.MessageDescriptor)
+	backendAddr, stopBackend := startStreamingRawBackend(t, reqDesc, respDesc)
+	defer stopBackend()
+
+	service := domain.Service{
+		ID:                  "echo",
+		Name:                "Echo",
+		PackageSource:       "fixture",
+		PackageArtifactPath: "pkg",
+		PackageSHA256:       "pkgsha",
+		DescriptorPath:      filepath.Join(dataDir, "descriptor.protoset"),
+		DescriptorSHA256:    compiled.DescriptorSHA256,
+		DescriptorVersion:   compiled.DescriptorVersion,
+		NodeEntry:           "echo",
+		Methods:             compiled.Methods,
+		RuntimeMode:         domain.RuntimeModeScaleToZero,
+	}
+	if err := st.UpsertService(ctx, service); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertInstance(ctx, domain.Instance{ID: "echo-test", ServiceID: "echo", Name: "Echo Test", Enabled: true, Status: domain.StatusRunning, ListenAddr: backendAddr, NodeEntry: "echo", ConfigJSON: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCapset(ctx, domain.Capset{ID: "dev", Name: "Dev", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddCapsetInstance(ctx, domain.CapsetInstance{ID: "dev:echo-test", CapsetID: "dev", ServiceID: "echo", InstanceID: "echo-test", IncludeAllMethods: true, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddCapsetMethod(ctx, domain.CapsetMethod{CapsetInstanceID: "dev:echo-test", MethodFullName: "echo.v1.EchoService/ServerStream", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	warmer := &countingWarmer{}
+	gateway := &Gateway{Store: st, ScaleToZeroWarmer: warmer}
+	item := mustFindExposed(t, st, "ServerStream")
+	front := &failingFrontStream{ctx: ctx, req: []byte(*echoRawFrame(t, reqDesc, "server", 2))}
+	if err := gateway.proxyServerStream(front, item); err == nil {
+		t.Fatal("proxy returned nil despite a failing front stream")
+	}
+	if got := warmer.releases.Load(); got != 1 {
+		t.Fatalf("request ref releases = %d, want 1", got)
+	}
+}
+
+// statusWarmer fails EnsureStarted with a pre-built gRPC status error.
+type statusWarmer struct{ err error }
+
+func (w statusWarmer) EnsureStarted(context.Context, string) (func(), error) {
+	return nil, w.err
+}
+
+func (w statusWarmer) TouchInstance(string) {}
+
+func TestInvokeWarmDoesNotDoubleWrapStatusError(t *testing.T) {
+	want := status.Error(codes.Unavailable, "backend instance is stopped")
+	gateway := &Gateway{ScaleToZeroWarmer: statusWarmer{err: want}}
+	_, err := gateway.invokeWarm(context.Background(), store.ExposedMethod{Instance: domain.Instance{ID: "stz"}}, nil)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("code = %v, want Unavailable", status.Code(err))
+	}
+	if strings.Count(err.Error(), "rpc error") != 1 {
+		t.Fatalf("status error was wrapped twice: %v", err)
+	}
+}
+
+func TestInvokeWarmMapsContextErrors(t *testing.T) {
+	cases := []struct {
+		err  error
+		code codes.Code
+	}{
+		{context.Canceled, codes.Canceled},
+		{context.DeadlineExceeded, codes.DeadlineExceeded},
+	}
+	for _, tc := range cases {
+		gateway := &Gateway{ScaleToZeroWarmer: statusWarmer{err: tc.err}}
+		_, err := gateway.invokeWarm(context.Background(), store.ExposedMethod{Instance: domain.Instance{ID: "stz"}}, nil)
+		if status.Code(err) != tc.code {
+			t.Fatalf("%v mapped to %v, want %v", tc.err, status.Code(err), tc.code)
+		}
+	}
+}
+
+func TestHTTPHeaderForwardingProtocols(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(filepath.Join(dataDir, "octobus.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	compiled := compileFixture(t, dataDir)
+	files, err := protodesc.NewFiles(compiled.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqAny, err := files.FindDescriptorByName("echo.v1.EchoRequest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAny, err := files.FindDescriptorByName("echo.v1.EchoResponse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqDesc := reqAny.(protoreflect.MessageDescriptor)
+	respDesc := respAny.(protoreflect.MessageDescriptor)
+	backendAddr, stopBackend, captured := startMetadataRawBackend(t, reqDesc, respDesc)
+	defer stopBackend()
+
+	service := domain.Service{ID: "echo", Name: "Echo", PackageSource: "fixture", PackageArtifactPath: "pkg", PackageSHA256: "pkgsha", DescriptorPath: filepath.Join(dataDir, "descriptor.protoset"), DescriptorSHA256: compiled.DescriptorSHA256, DescriptorVersion: compiled.DescriptorVersion, NodeEntry: "echo", Methods: compiled.Methods}
+	if err := st.UpsertService(ctx, service); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertInstance(ctx, domain.Instance{ID: "echo-test", ServiceID: "echo", Name: "Echo Test", Enabled: true, Status: domain.StatusRunning, ListenAddr: backendAddr, NodeEntry: "echo", ConfigJSON: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCapset(ctx, domain.Capset{ID: "dev", Name: "Dev", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddCapsetInstance(ctx, domain.CapsetInstance{ID: "dev:echo-test", CapsetID: "dev", ServiceID: "echo", InstanceID: "echo-test", IncludeAllMethods: true, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddCapsetMethod(ctx, domain.CapsetMethod{CapsetInstanceID: "dev:echo-test", MethodFullName: "echo.v1.EchoService/Echo", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := ParseHTTPHeaderForwards([]string{"aUtHoRiZaTiOn=X-Octobus-Ext-Authorization"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := &Gateway{Store: st, HTTPHeaderForwards: rules}
+	t.Cleanup(func() { _ = gateway.Close() })
+
+	for _, protocol := range []string{"connect", "mcp"} {
+		for _, source := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/source=%t", protocol, source), func(t *testing.T) {
+				path := "/capsets/dev/connect/echo-test/echo.v1.EchoService/Echo"
+				body := `{"text":"metadata"}`
+				if protocol == "mcp" {
+					path = "/capsets/dev/mcp"
+					body = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo__echo-test__echo","arguments":{"text":"metadata"}}}`
+				}
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Octobus-Ext-Authorization", "forged")
+				if source {
+					req.Header.Set("Authorization", "Bearer original")
+				}
+				w := httptest.NewRecorder()
+				gateway.Handler().ServeHTTP(w, req)
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"echoed":"metadata"`) {
+					t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+				}
+				select {
+				case md := <-captured:
+					want := []string(nil)
+					if source {
+						want = []string{"Bearer original"}
+					}
+					if !reflect.DeepEqual(md.Get("x-octobus-ext-authorization"), want) {
+						t.Fatal("incorrect forwarded authorization")
+					}
+					if len(md.Get("authorization")) != 0 {
+						t.Fatal("raw authorization leaked")
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("backend did not capture metadata")
+				}
+				if source && req.Header.Get("Authorization") != "Bearer original" {
+					t.Fatal("source header changed")
+				}
+			})
+		}
+	}
+	// Capset auth continues to use the original Authorization header.
+	if _, err := st.AddCapsetToken(ctx, domain.CapsetToken{ID: "key", CapsetID: "dev"}, "original"); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"original", "wrong"} {
+		req := httptest.NewRequest(http.MethodPost, "/capsets/dev/connect/echo-test/echo.v1.EchoService/Echo", strings.NewReader(`{"text":"auth"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		gateway.Handler().ServeHTTP(w, req)
+		if token == "original" {
+			if w.Code != http.StatusOK {
+				t.Fatalf("authorized status=%d", w.Code)
+			}
+			<-captured
+		} else if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthorized status=%d", w.Code)
+		}
+	}
+	raw, err := proto.Marshal(dynamicpb.NewMessage(reqDesc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcCtx := metadata.NewIncomingContext(ctx, metadata.Pairs("x-octobus-capset", "dev", "x-octobus-instance", "echo-test", "authorization", "Bearer original", "x-octobus-ext-authorization", "grpc-client"))
+	if _, err := gateway.UnaryProxy(grpcCtx, "/echo.v1.EchoService/Echo", raw); err != nil {
+		t.Fatal(err)
+	}
+	if got := (<-captured).Get("x-octobus-ext-authorization"); len(got) != 1 || got[0] != "grpc-client" {
+		t.Fatal("HTTP rules affected gRPC")
+	}
 }

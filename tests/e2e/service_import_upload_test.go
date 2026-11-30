@@ -1,7 +1,11 @@
 package e2e
 
 import (
+	"archive/zip"
 	"encoding/json"
+	"io"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -116,5 +120,89 @@ func TestServiceImportAutoUploadsClientLocalDirectory(t *testing.T) {
 	}
 	if row["package_sha256"] == "" || row["descriptor_sha256"] == "" {
 		t.Fatalf("import did not persist package and descriptor hashes: %+v", row)
+	}
+}
+
+// The instance is launched by exec'ing the package entry, so a zip whose writer
+// recorded Unix modes but left the creator host at MS-DOS has to keep it executable.
+func TestServiceImportUploadedZipStartsInstance(t *testing.T) {
+	h := newHarness(t)
+	clientRoot := filepath.Join(h.root, "client")
+	pkg := createFixturePackage(t, clientRoot, fixtureV1)
+	zipPath := filepath.Join(clientRoot, "echo-wrapper.zip")
+	writeZipWithCreatorHost(t, zipPath, pkg, 0)
+	configPath := filepath.Join(h.root, "config.json")
+	writeJSONFile(t, configPath, map[string]any{"token": "secret-token", "projectKey": "project-a"})
+	secretPath := filepath.Join(h.root, "echo-secret.json")
+	writeJSONFile(t, secretPath, map[string]any{"apiToken": "fixture-secret"})
+
+	h.mustCLI("service", "import", "echo", "--offline", zipPath)
+
+	if row := h.readDB(`SELECT package_source FROM services WHERE id = ?`, "echo"); row["package_source"] != "client-upload:echo-wrapper.zip" {
+		t.Fatalf("zip was not uploaded as a client-local archive: %+v", row)
+	}
+	h.mustCLI("instance", "create", "echo-test", "--service", "echo", "--config", configPath, "--secret", secretPath)
+	h.mustCLI("capset", "create", "dev", "--name", "DevAgent")
+	h.mustCLI("capset", "add-instance", "dev", "echo-test")
+	echo := requireMethod(t, h.waitCatalogRunning(), "echo.v1.EchoService/Echo")
+	var resp map[string]any
+	h.publicConnect(echo.Endpoint, `{"text":"zipped"}`, http.StatusOK, &resp)
+	if resp["text"] != "zipped" {
+		t.Fatalf("Echo call failed: %+v", resp)
+	}
+}
+
+// writeZipWithCreatorHost zips src with every entry's creator host forced to
+// creatorHost (the high byte of "version made by"; 3 is Unix).
+func writeZipWithCreatorHost(t *testing.T, dst, src string, creatorHost uint16) {
+	t.Helper()
+	out, err := os.Create(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	zw := zip.NewWriter(out)
+	defer zw.Close()
+	err = filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == src {
+			return nil
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		header, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		header.Name = filepath.ToSlash(rel)
+		if info.IsDir() {
+			header.Name += "/"
+		}
+		header.CreatorVersion = header.CreatorVersion&0xff | creatorHost<<8
+		w, err := zw.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		_, err = io.Copy(w, in)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

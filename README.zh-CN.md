@@ -39,6 +39,8 @@ daemon 默认监听单一端口 `127.0.0.1:9000`。admin API、gRPC、Connect RP
 
 service package 默认使用 `long-running` 运行模式：instance 创建或启动后会拉起一个常驻 Node.js gRPC 子进程。package 也可以在 `service.json` 中声明 `"runtime":{"mode":"on-demand"}`：这类 instance 不预启动、不保存 PID 或监听地址，每次请求到达时由 OctoBus 启动一次短生命周期 `invoke` 子进程。
 
+第三种模式 `scale-to-zero` 让常驻 `serve` 子进程在调用间保持热身：首个请求拉起它（并发的首批请求合并为一次启动），空闲超过 `OCTOBUS_SCALE_TO_ZERO_IDLE_TTL`（默认 15m）后被停回冷态，热进程池上限为 `OCTOBUS_SCALE_TO_ZERO_MAX_INSTANCES`（默认 32，超出按最久未用淘汰）。被停的 scale-to-zero 实例保留 `enabled` 并回到 `stopped`，下次请求会重新热身。可通过 `instance create/update --runtime-mode scale-to-zero` 按实例设置，也可在 `service.json` 中声明 `"runtime":{"mode":"scale-to-zero"}`；实例随时可以覆盖服务的模式。守护进程还会周期性（`OCTOBUS_RECONCILE_INTERVAL`，默认 5m）将真实运行时进程与存储对账：在 Linux 上清理泄漏的 serve 进程（归因依赖 `/proc`）；所有平台都会修复陈旧行并重启已启用的死亡 long-running 实例。对已存在的实例执行 `instance create` 只会收敛存储的定义，不会改变运维的启停状态——启停请用 `instance start`/`stop`。
+
 ## 启动 daemon
 
 ### 从 npm 安装
@@ -67,10 +69,27 @@ docker run --rm \
   -p 9000:9000 \
   -e OCTOBUS_BOOTSTRAP_ADMIN_TOKEN=... \
   -v octobus-data:/var/lib/octobus \
-  ghcr.io/chaitin/octobus:latest
+  docker.io/chaitin/octobus:latest
 ```
 
 容器默认监听 `0.0.0.0:9000`，daemon 状态保存在 `/var/lib/octobus`。
+
+镜像默认使用非 root 用户 `octobus` 运行。上面的 named volume 示例会自动
+使用正确的目录归属。如果改用宿主机目录 bind mount，请先创建目录，并把
+目录的所有者设置为镜像中的 `octobus` 用户，再启动 daemon：
+
+```bash
+mkdir -p ./octobus-data
+# 将 <uid>:<gid> 替换为镜像中 octobus 用户的实际 UID:GID：
+docker run --rm --entrypoint id docker.io/chaitin/octobus:latest -u octobus
+docker run --rm --entrypoint id docker.io/chaitin/octobus:latest -g octobus
+sudo chown -R <uid>:<gid> ./octobus-data
+
+docker run --rm \
+  -p 9000:9000 \
+  -v "$PWD/octobus-data:/var/lib/octobus" \
+  docker.io/chaitin/octobus:latest
+```
 
 ### 从 checkout 构建
 
@@ -242,6 +261,7 @@ curl -X POST \
 - 使用 `service import --dry-run` 可以在真正导入前预览这次导入会产生什么。响应包含 `dry_run: true`、`update`（是否会覆盖已有 service）、`existing_service`（当前已部署的 service 记录，新建时为 `null`；比对它的 `PackageSHA256` / `DescriptorSHA256` 与确认时记录的基线，即可发现线上是不是已经被人换过），以及真实导入将会写入的 service 记录，其中有完整的 `Methods` 列表、`DescriptorVersion`、`DescriptorSHA256`、`NodeEntry` 和 `RuntimeMode`。dry-run 仍会获取 source、按 `--build` 策略构建并编译 descriptor，但会跳过运行时依赖安装，不写 `artifacts/services/<id>`，不更新 service 记录，也不重启任何 instance。recursive dry-run 返回 `services` 和 `existing_service_ids`。dry-run 不重启任何实例，因此它的 `restarted_instances` 恒为空；真实导入会重启哪些实例由 `would_restart_instances` 给出（recursive 模式按 service 分组）。`--reinstall` 只作用于被跳过的运行时依赖安装，对 `--dry-run` 没有影响，两个 flag 同时传时 CLI 会明确提示；`--offline` 还会作用于构建阶段仍会执行的依赖安装。因此 dry-run 仍会 clone Git source、执行包内 lifecycle script（`prepack`/`prepare`/`build`），它保证的只是 daemon 状态不变
 - `instance` 支持 `list/get/update/delete/update-config/update-secret/start/stop/restart`；`create` 对 `long-running` service 默认会立即启动实例，配置可以来自 `--config`、`--config-json` 或 stdin，敏感信息可以来自 `--secret`、`--secret-json` 或 stdin
 - `on-demand` instance 会保持 enabled/running 的逻辑状态，但 `start/stop/restart` 和带 `--restart` 的配置更新会返回运行模式不支持持久运行时控制的错误
+- `scale-to-zero` instance 以冷态创建（enabled、stopped、无进程）。首个请求将其热身；空闲超过 `OCTOBUS_SCALE_TO_ZERO_IDLE_TTL` 后守护进程将其停回 `stopped`，同时保留 `enabled`。`start/stop/restart` 与 `long-running` 一致：`stop` 会将实例标记为 disabled，直到显式 `start`
 - `capset` 支持 `list/get/update/delete/add-instance/remove-instance`，也可以用 `select-method` / `unselect-method` 精确控制暴露的方法；`add-token/list-tokens/remove-token` 用于管理访问 token
 - `capset add-instance` 接收 capset id 和 instance id 两个位置参数，service 会从 instance 记录反查；该命令默认选择全部 methods，并在执行时静态展开当前 service 的所有 methods；可用 `--no-all-methods` 改为之后通过 `select-method` 精确选择。gRPC catalog 会包含已选择的 unary 和 streaming methods；Connect RPC、MCP 和 OpenAPI 只包含 unary methods。service 后续更新新增 method 时，不会自动暴露到已有 capset
 
@@ -280,6 +300,20 @@ grpcurl -plaintext \
 ```
 
 OctoBus 转发到后端 Node instance 前会剥离 `x-octobus-*` 控制 metadata，但 `x-octobus-ext-*` 是透传例外。业务扩展 metadata 使用 `x-octobus-ext-*` 命名，例如 `x-octobus-ext-business-request-id` 和 `x-octobus-ext-username`，会透传给 service package。calculator 示例优先读取 `x-octobus-ext-business-request-id`，并兼容旧的 `x-business-request-id`。long-running service 的 gRPC 网关支持 unary、server streaming、client streaming 和 bidirectional streaming；on-demand service 只支持 unary invoke。
+
+HTTP header 改名转发默认关闭。可在启动 daemon 时配置，将认证信息复制到 MCP 和 Connect RPC 的 service metadata：
+
+```bash
+./bin/octobus serve --http-header-forward 'Authorization=x-octobus-ext-authorization'
+# 等价的环境变量配置：
+export OCTOBUS_HTTP_HEADER_FORWARD='Authorization=x-octobus-ext-authorization'
+```
+
+多个 `SOURCE=TARGET` 规则可重复传入参数或以逗号分隔。显式参数覆盖环境变量；`--http-header-forward=` 可禁用规则。header 名大小写不敏感，目标必须为后缀非空的 `x-octobus-ext-*`，`SOURCE` 与 `TARGET` 不能相同，重复目标会在启动时被拒绝。规则在 HTTP header 转为 metadata 前复制原始源 header 的全部值：覆盖客户端提交的同名目标，源不存在时清除目标；多个规则始终读取原始 header，不串联执行。源 header 保留，继续用于 capset 认证。规则仅用于 MCP / Connect RPC 的 HTTP 请求，不影响 gRPC metadata，也不记录 header 值；gRPC 客户端应直接发送 `x-octobus-ext-*` metadata。package 可通过 `ctx.getMetadata("x-octobus-ext-authorization")` 读取复制后的值。
+
+此功能只负责转发，不负责认证；需要认证时，package 必须自行校验收到的凭据。现有 capset 认证独立生效。
+
+注意：capset 开启 token 时，转发值就是该 capset 的 token，package 因此获得该 capset 的全域能力。`/admin/*` 与 `/capsets/*` 共用同一个 public listener，不要把 admin 或 capset 凭据转发给不可信 package，否则 package 可复用该凭据调用 daemon API。只转发 package 应当看到的 header，并避免记录其值。
 
 ### Connect RPC
 
@@ -545,9 +579,10 @@ go test ./tests/e2e -count=1
 
 GitHub Actions 中的默认 CI 是轻量验证：检查公开痕迹、Go 格式和 vet，运行
 `go test ./cmd/... ./internal/...`，构建 binary，并在 `sdk` 目录执行 npm test/build/pack
-dry-run。完整 `task test` 和 e2e 仍是本地门禁。SDK 发布由 GitHub Release published
-事件触发，release tag 必须为 `sdk-v<version>` 且匹配 `sdk/package.json.version`，并需要
-仓库 secret `NPM_TOKEN`。
+dry-run。完整 `task test` 和 e2e 仍是本地门禁。OctoBus binary 包发布仅由 `v<version>`
+tag push 构建触发，tag 版本必须匹配 `npm/octobus/package.json.version`；SDK 发布仅由
+`sdk-v<version>` tag push 构建触发，tag 版本必须匹配 `sdk/package.json.version`。两条
+发布路径都通过 npm trusted publishing（GitHub OIDC）认证，无需仓库 secret。
 
 ##  社区与支持
 欢迎加入技术社区，与更多开发者交流 OctoBus 的使用、部署和开发经验。

@@ -32,6 +32,7 @@ import (
 	"octobus/internal/domain"
 	"octobus/internal/egressrules"
 	"octobus/internal/hardening"
+	"octobus/internal/packageimport"
 	"octobus/internal/store"
 
 	"google.golang.org/grpc"
@@ -50,10 +51,11 @@ import (
 )
 
 type Gateway struct {
-	Store        *store.Store
-	DataDir      string
-	AccessLogger accessLogger
-	Logger       *slog.Logger
+	Store              *store.Store
+	DataDir            string
+	AccessLogger       accessLogger
+	HTTPHeaderForwards HTTPHeaderForwards
+	Logger             *slog.Logger
 	// RuntimeHardening selects the restrictions applied to on-demand runtimes.
 	RuntimeHardening hardening.Level
 	// RuntimeNode describes the node binary on-demand runtimes launch with.
@@ -61,14 +63,62 @@ type Gateway struct {
 	// RuntimeRulesPath is the egress rules on-demand runtimes load, as written
 	// by egressrules.Ensure. Required when RuntimeHardening is LevelNode.
 	RuntimeRulesPath string
+	// OnDemandTimeout bounds one on-demand invocation. Zero keeps the default.
+	OnDemandTimeout time.Duration
+	// OnDemandMaxOutputBytes bounds one on-demand process's stdout and stderr.
+	// Zero keeps the default.
+	OnDemandMaxOutputBytes int64
+	// OnDemandConcurrency bounds how many on-demand processes may run at once
+	// across all services. Zero keeps the default.
+	OnDemandConcurrency int
+	// ScaleToZeroWarmer warms scale-to-zero instances before a backend call. It is the
+	// supervisor; nil keeps scale-to-zero instances unrouted (tests without a daemon).
+	ScaleToZeroWarmer ScaleToZeroWarmer
 
 	mu            sync.Mutex
 	conns         map[string]*grpc.ClientConn
 	mcpToolsCache map[string][]map[string]any
 	connectCache  map[string]http.Handler
+
+	onDemandOnce  sync.Once
+	onDemandSlots chan struct{}
 }
 
-const DefaultMaxRequestBytes int64 = 1 << 20
+// ScaleToZeroWarmer is the supervisor's scale-to-zero surface. EnsureStarted merges
+// concurrent callers into one start and returns a release for the request ref
+// that keeps the idle stopper from parking the instance mid-request.
+type ScaleToZeroWarmer interface {
+	EnsureStarted(ctx context.Context, instanceID string) (release func(), err error)
+	TouchInstance(instanceID string)
+}
+
+const (
+	DefaultMaxRequestBytes int64 = 1 << 20
+	maxOnDemandConcurrent        = 32
+	maxOnDemandOutputBytes int64 = 8 << 20
+	maxOnDemandTimeout           = 30 * time.Second
+)
+
+func (g *Gateway) onDemandConcurrency() int {
+	if g.OnDemandConcurrency > 0 {
+		return g.OnDemandConcurrency
+	}
+	return maxOnDemandConcurrent
+}
+
+func (g *Gateway) onDemandOutputLimit() int64 {
+	if g.OnDemandMaxOutputBytes > 0 {
+		return g.OnDemandMaxOutputBytes
+	}
+	return maxOnDemandOutputBytes
+}
+
+func (g *Gateway) onDemandTimeout() time.Duration {
+	if g.OnDemandTimeout > 0 {
+		return g.OnDemandTimeout
+	}
+	return maxOnDemandTimeout
+}
 
 // onDemandWaitDelay bounds how long an invoke waits for output pipes after the
 // runtime exits. A descendant that inherited stdout/stderr would otherwise keep
@@ -187,7 +237,7 @@ func (g *Gateway) CatalogWithOptions(ctx context.Context, capsetID string, opts 
 		if opts.IncludeGRPC {
 			cat.GRPC = append(cat.GRPC, GRPCCatalogItem{
 				ServiceID:             item.Service.ID,
-				RuntimeMode:           string(item.Service.RuntimeMode),
+				RuntimeMode:           string(domain.EffectiveRuntimeMode(item.Service, item.Instance)),
 				InstanceID:            item.Instance.ID,
 				MethodFullName:        item.Method.FullName,
 				MethodPath:            "/" + item.Method.FullName,
@@ -205,7 +255,7 @@ func (g *Gateway) CatalogWithOptions(ctx context.Context, capsetID string, opts 
 		if opts.IncludeMCP {
 			cat.MCP = append(cat.MCP, MCPCatalogItem{
 				ServiceID:             item.Service.ID,
-				RuntimeMode:           string(item.Service.RuntimeMode),
+				RuntimeMode:           string(domain.EffectiveRuntimeMode(item.Service, item.Instance)),
 				InstanceID:            item.Instance.ID,
 				MethodFullName:        item.Method.FullName,
 				Endpoint:              fmt.Sprintf("/capsets/%s/mcp", item.Capset.ID),
@@ -220,7 +270,7 @@ func (g *Gateway) CatalogWithOptions(ctx context.Context, capsetID string, opts 
 		if opts.IncludeConnect {
 			cat.ConnectRPC = append(cat.ConnectRPC, ConnectRPCCatalogItem{
 				ServiceID:             item.Service.ID,
-				RuntimeMode:           string(item.Service.RuntimeMode),
+				RuntimeMode:           string(domain.EffectiveRuntimeMode(item.Service, item.Instance)),
 				InstanceID:            item.Instance.ID,
 				MethodFullName:        item.Method.FullName,
 				Procedure:             "/" + item.Method.FullName,
@@ -719,7 +769,7 @@ func (g *Gateway) HandleConnectRPC(w http.ResponseWriter, r *http.Request) {
 		connect.NewErrorWriter().Write(recorder, r, connect.NewError(connect.CodeInternal, err))
 		return
 	}
-	ctx := metadata.NewIncomingContext(r.Context(), forwardMetadataFromHeaders(r.Header))
+	ctx := metadata.NewIncomingContext(r.Context(), forwardMetadataFromHeaders(g.HTTPHeaderForwards.apply(r.Header)))
 	ctx = context.WithValue(ctx, connectExposedMethodKey{}, item)
 	r = r.WithContext(ctx)
 	r.URL.Path = "/" + item.Method.FullName
@@ -763,7 +813,7 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(recorder, http.StatusUnauthorized, mcpProtocolError(nil, err.Error()))
 		return
 	}
-	r = r.WithContext(metadata.NewIncomingContext(r.Context(), forwardMetadataFromHeaders(r.Header)))
+	r = r.WithContext(metadata.NewIncomingContext(r.Context(), forwardMetadataFromHeaders(g.HTTPHeaderForwards.apply(r.Header))))
 	r.Body = http.MaxBytesReader(recorder, r.Body, DefaultMaxRequestBytes)
 	var req struct {
 		JSONRPC string          `json:"jsonrpc"`
@@ -1517,11 +1567,72 @@ func bearerToken(value string) string {
 }
 
 func (g *Gateway) invokeRaw(ctx context.Context, item store.ExposedMethod, req []byte) ([]byte, error) {
-	if item.Service.RuntimeMode == domain.RuntimeModeOnDemand {
+	if domain.EffectiveRuntimeMode(item.Service, item.Instance) == domain.RuntimeModeOnDemand {
 		if !item.Method.Unary {
 			return nil, status.Error(codes.Unimplemented, "streaming methods are not supported by on-demand runtime")
 		}
 		return g.invokeOnDemand(ctx, item, req)
+	}
+	if domain.EffectiveRuntimeMode(item.Service, item.Instance) == domain.RuntimeModeScaleToZero {
+		return g.invokeWarm(ctx, item, req)
+	}
+	return g.invokeBackend(ctx, item, req)
+}
+
+// warm ensures a scale-to-zero instance is resident and returns the release for
+// its request ref. Error mapping lives here so the unary and streaming paths
+// cannot drift; a canceled or expired request keeps its code instead of
+// becoming a retryable Unavailable.
+func (g *Gateway) warm(ctx context.Context, item store.ExposedMethod) (func(), error) {
+	if g.ScaleToZeroWarmer == nil {
+		return nil, status.Error(codes.Unavailable, "scale-to-zero runtime mode is not served by this daemon")
+	}
+	release, err := g.ScaleToZeroWarmer.EnsureStarted(ctx, item.Instance.ID)
+	if err != nil {
+		// The supervisor may already return a gRPC status error; wrapping it
+		// again would double the "rpc error: code = Unavailable" prefix.
+		if _, ok := status.FromError(err); ok {
+			return nil, err
+		}
+		switch {
+		case errors.Is(err, context.Canceled):
+			return nil, status.Error(codes.Canceled, err.Error())
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, status.Error(codes.DeadlineExceeded, err.Error())
+		default:
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+	}
+	return release, nil
+}
+
+// invokeWarm warms a scale-to-zero instance, then takes the long-running backend path.
+// The request ref is held across the backend call so the idle stopper cannot
+// park the instance mid-request.
+func (g *Gateway) invokeWarm(ctx context.Context, item store.ExposedMethod, req []byte) ([]byte, error) {
+	release, err := g.warm(ctx, item)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return g.invokeBackend(ctx, item, req)
+}
+
+func (g *Gateway) invokeBackend(ctx context.Context, item store.ExposedMethod, req []byte) ([]byte, error) {
+	// A scale-to-zero instance's row flips running->stopped on every idle park, so the
+	// cached snapshot the request arrived with may be stale in either
+	// direction. Re-read ListenAddr after warming: EnsureStarted has filled it
+	// for a freshly started instance, and a warm instance's address is stable
+	// for the process's lifetime. The scale-to-zero path always re-reads: the
+	// snapshot may still claim the previous generation's addr is running after
+	// an idle park plus a cold start landed in between.
+	if domain.EffectiveRuntimeMode(item.Service, item.Instance) == domain.RuntimeModeScaleToZero ||
+		item.Instance.ListenAddr == "" || string(item.Instance.Status) != "running" {
+		fresh, err := g.Store.GetInstance(ctx, item.Instance.ID)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "backend instance is not running")
+		}
+		item.Instance = fresh
 	}
 	if item.Instance.ListenAddr == "" || string(item.Instance.Status) != "running" {
 		return nil, status.Error(codes.Unavailable, "backend instance is not running")
@@ -1544,8 +1655,99 @@ func (g *Gateway) invokeRaw(ctx context.Context, item store.ExposedMethod, req [
 }
 
 func (g *Gateway) newBackendStream(ctx context.Context, item store.ExposedMethod) (grpc.ClientStream, error) {
-	if item.Service.RuntimeMode == domain.RuntimeModeOnDemand {
+	if domain.EffectiveRuntimeMode(item.Service, item.Instance) == domain.RuntimeModeOnDemand {
 		return nil, status.Error(codes.Unimplemented, "streaming methods are not supported by on-demand runtime")
+	}
+	if domain.EffectiveRuntimeMode(item.Service, item.Instance) == domain.RuntimeModeScaleToZero {
+		return g.newWarmStream(ctx, item)
+	}
+	return g.backendStream(ctx, item)
+}
+
+// newWarmStream warms a scale-to-zero instance, then opens the backend stream. The
+// request ref is held until Release is called: the proxies defer Release, and
+// the returned wrapper's RecvMsg and SendMsg refresh the activity clock per
+// message. RecvMsg/SendMsg also release on error, so a proxy that stops using
+// the stream without an explicit Release still drops the ref.
+func (g *Gateway) newWarmStream(ctx context.Context, item store.ExposedMethod) (grpc.ClientStream, error) {
+	release, err := g.warm(ctx, item)
+	if err != nil {
+		return nil, err
+	}
+	// A warm instance's row already claims running; a freshly warmed one was
+	// filled by EnsureStarted. Re-read for the stale-snapshot case.
+	fresh, err := g.Store.GetInstance(ctx, item.Instance.ID)
+	if err != nil {
+		// Force backendStream's own re-read instead of dialing the stale
+		// snapshot; it surfaces a store failure as Unavailable.
+		item.Instance.ListenAddr = ""
+	} else {
+		item.Instance = fresh
+	}
+	stream, err := g.backendStream(ctx, item)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &warmStream{ClientStream: stream, warmer: g.ScaleToZeroWarmer, instanceID: item.Instance.ID, release: release}, nil
+}
+
+// warmStream wraps a backend stream for a scale-to-zero instance: it refreshes the
+// activity clock per frame so a live stream keeps its LRU position, and drops
+// the request ref when the caller finishes reading.
+type warmStream struct {
+	grpc.ClientStream
+	warmer     ScaleToZeroWarmer
+	instanceID string
+	release    func()
+	once       sync.Once
+}
+
+func (w *warmStream) releaseOnce() {
+	w.once.Do(func() {
+		w.release()
+	})
+}
+
+// Release drops the request ref. Proxies defer it so that every early return
+// (a client that hangs up mid-stream, a backend send failure) releases the ref;
+// it is idempotent and safe alongside the per-message release.
+func (w *warmStream) Release() {
+	w.releaseOnce()
+}
+
+func (w *warmStream) RecvMsg(m any) error {
+	err := w.ClientStream.RecvMsg(m)
+	if err != nil {
+		w.releaseOnce()
+		return err
+	}
+	w.warmer.TouchInstance(w.instanceID)
+	return nil
+}
+
+func (w *warmStream) SendMsg(m any) error {
+	err := w.ClientStream.SendMsg(m)
+	if err != nil {
+		w.releaseOnce()
+		return err
+	}
+	w.warmer.TouchInstance(w.instanceID)
+	return nil
+}
+
+func (w *warmStream) CloseSend() error {
+	err := w.ClientStream.CloseSend()
+	return err
+}
+
+func (g *Gateway) backendStream(ctx context.Context, item store.ExposedMethod) (grpc.ClientStream, error) {
+	if item.Instance.ListenAddr == "" || string(item.Instance.Status) != "running" {
+		fresh, err := g.Store.GetInstance(ctx, item.Instance.ID)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "backend instance is not running")
+		}
+		item.Instance = fresh
 	}
 	if item.Instance.ListenAddr == "" || string(item.Instance.Status) != "running" {
 		return nil, status.Error(codes.Unavailable, "backend instance is not running")
@@ -1574,8 +1776,15 @@ func (g *Gateway) invokeOnDemand(ctx context.Context, item store.ExposedMethod, 
 	if dataDir == "" {
 		return nil, status.Error(codes.Internal, "gateway data dir is not configured")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, g.onDemandTimeout())
 	defer cancel()
+	if !g.acquireOnDemandSlot(ctx) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
+		return nil, status.Error(codes.ResourceExhausted, "on-demand invocation capacity exhausted")
+	}
+	defer g.releaseOnDemandSlot()
 
 	workdir := filepath.Join(dataDir, "instances", item.Instance.ID)
 	tmpParent := filepath.Join(workdir, "tmp")
@@ -1634,6 +1843,10 @@ func (g *Gateway) invokeOnDemand(ctx context.Context, item store.ExposedMethod, 
 		RulesPath:  g.RuntimeRulesPath,
 		ServiceDir: serviceDir,
 		Workdir:    workdir,
+		// package/ and runtime/ may be symlinks into the shared runtime tree
+		// store; the grant is the resolved tree, not the whole store. See the
+		// supervisor's launch path for why and for the failure fallback.
+		ExtraReadDirs: packageimport.SharedTreeReadGrants(dataDir, item.Service.ID),
 		Env: []string{
 			"OCTOBUS_SERVICE_ID=" + item.Service.ID,
 			"OCTOBUS_INSTANCE_ID=" + item.Instance.ID,
@@ -1647,7 +1860,9 @@ func (g *Gateway) invokeOnDemand(ctx context.Context, item store.ExposedMethod, 
 	cmd.Cancel = func() error { return hardening.Kill(cmd) }
 	cmd.WaitDelay = onDemandWaitDelay
 	cmd.Stdin = bytes.NewReader(req)
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr boundedBuffer
+	stdout.Limit = g.onDemandOutputLimit()
+	stderr.Limit = g.onDemandOutputLimit()
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err = cmd.Run()
@@ -1676,16 +1891,73 @@ func (g *Gateway) invokeOnDemand(ctx context.Context, item store.ExposedMethod, 
 		// an ExitError instead; the ExitError check is defensive.
 		err = nil
 	}
-	if ctx.Err() == context.DeadlineExceeded {
-		return nil, status.Error(codes.DeadlineExceeded, "on-demand invoke timed out")
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, status.FromContextError(ctxErr).Err()
 	}
 	if err != nil {
+		if _, _, structured := parseOctobusError(stderr.String()); !structured && g.Logger != nil {
+			g.Logger.Warn("runtime_on_demand_failed",
+				"service_id", item.Service.ID,
+				"instance_id", item.Instance.ID,
+				"method", item.Method.FullName,
+				"stderr", logPreview(stderr.String(), 1024))
+		}
 		return nil, onDemandProcessError(err, stderr.String())
+	}
+	if stdout.Truncated || stderr.Truncated {
+		return nil, status.Error(codes.ResourceExhausted, "on-demand process output exceeded limit")
 	}
 	if err := g.validateOnDemandResponse(item, stdout.Bytes()); err != nil {
 		return nil, err
 	}
 	return stdout.Bytes(), nil
+}
+
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	Limit     int64
+	Truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.Limit <= 0 {
+		b.Truncated = true
+		return len(p), nil
+	}
+	if int64(len(p)) > b.Limit {
+		_, _ = b.buf.Write(p[:int(b.Limit)])
+		b.Limit = 0
+		b.Truncated = true
+		return len(p), nil
+	}
+	b.Limit -= int64(len(p))
+	return b.buf.Write(p)
+}
+
+func (b *boundedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
+
+func (b *boundedBuffer) String() string {
+	return b.buf.String()
+}
+
+func (g *Gateway) acquireOnDemandSlot(ctx context.Context) bool {
+	g.onDemandOnce.Do(func() {
+		g.onDemandSlots = make(chan struct{}, g.onDemandConcurrency())
+	})
+	select {
+	case g.onDemandSlots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	default:
+		return false
+	}
+}
+
+func (g *Gateway) releaseOnDemandSlot() {
+	<-g.onDemandSlots
 }
 
 func secretReadFile(secret []byte) (*os.File, func(), error) {
@@ -1751,13 +2023,24 @@ func egressRefusals(stderrText string) []string {
 	return reasons
 }
 
+func logPreview(value string, limit int) string {
+	value = strings.TrimSpace(value)
+	if len(value) <= limit {
+		return value
+	}
+	return value[:limit] + "…"
+}
+
 func onDemandProcessError(err error, stderrText string) error {
 	if code, message, ok := parseOctobusError(stderrText); ok {
 		return status.Error(code, message)
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return status.Error(codes.Internal, strings.TrimSpace(stderrText))
+		// Do not return the runtime's raw stderr: it is service-controlled and
+		// may contain credentials or internal details the caller is not
+		// entitled to. The daemon logs a bounded preview instead.
+		return status.Error(codes.Internal, "on-demand runtime exited unsuccessfully")
 	}
 	return status.Error(codes.Unavailable, err.Error())
 }
@@ -1771,7 +2054,9 @@ func parseOctobusError(stderrText string) (codes.Code, string, bool) {
 		}
 		const prefix = "OCTOBUS_ERROR:"
 		if !strings.HasPrefix(line, prefix) {
-			return codes.OK, "", false
+			// The runtime may print diagnostics after its structured error;
+			// keep scanning rather than leaking the whole stderr.
+			continue
 		}
 		var payload struct {
 			Code    string `json:"code"`

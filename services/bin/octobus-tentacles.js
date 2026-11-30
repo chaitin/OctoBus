@@ -65,9 +65,17 @@ const services = {
     entryFile: "../chaitin__answer-platform_v25-05-001/bin/answer-platform.js",
     serviceModule: "../chaitin__answer-platform_v25-05-001/src/service.js",
   },
+  "answer-platform-v26": {
+    entryFile: "../chaitin__answer-platform_v26-07-002/bin/answer-platform-v26.js",
+    serviceModule: "../chaitin__answer-platform_v26-07-002/src/service.js",
+  },
   "safeline-waf": {
     entryFile: "../chaitin__safeline-waf/bin/safeline-waf.js",
     serviceModule: "../chaitin__safeline-waf/src/service.js",
+  },
+  "safeline-waf-login": {
+    entryFile: "../chaitin__safeline-waf-login/bin/safeline-waf-login.js",
+    serviceModule: "../chaitin__safeline-waf-login/src/service.js",
   },
   "safeline-waf-eliminate-false-positive": {
     entryFile: "../chaitin__safeline-waf-eliminate-false-positive/bin/safeline-waf-eliminate-false-positive.js",
@@ -104,6 +112,10 @@ const services = {
   "cloudwalker": {
     entryFile: "../chaitin__cloudwalker/bin/cloudwalker.js",
     serviceModule: "../chaitin__cloudwalker/src/service.js",
+  },
+  "cloudwalker-cwpp": {
+    entryFile: "../chaitin__cloudwalker-cwpp/bin/cloudwalker-cwpp.js",
+    serviceModule: "../chaitin__cloudwalker-cwpp/src/service.js",
   },
   "t-answer-ndr": {
     entryFile: "../chaitin__t-answer-ndr/bin/t-answer-ndr.js",

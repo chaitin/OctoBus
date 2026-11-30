@@ -33,6 +33,11 @@ type RuntimeMode string
 const (
 	RuntimeModeLongRunning RuntimeMode = "long-running"
 	RuntimeModeOnDemand    RuntimeMode = "on-demand"
+	// RuntimeModeScaleToZero keeps a resident serve process warm between calls: the
+	// first call starts it (supervisor EnsureStarted), the idle stopper parks
+	// it after OCTOBUS_SCALE_TO_ZERO_IDLE_TTL. It trades the on-demand mode's guaranteed
+	// cold isolation for a warm path, bounded by the warm-pool cap.
+	RuntimeModeScaleToZero RuntimeMode = "scale-to-zero"
 )
 
 type Service struct {
@@ -70,14 +75,17 @@ type Method struct {
 }
 
 type Instance struct {
-	ID           string
-	ServiceID    string
-	Name         string
-	Enabled      bool
-	Status       InstanceStatus
-	PID          *int
-	ListenAddr   string
-	NodeEntry    string
+	ID         string
+	ServiceID  string
+	Name       string
+	Enabled    bool
+	Status     InstanceStatus
+	PID        *int
+	ListenAddr string
+	NodeEntry  string
+	// RuntimeMode overrides the Service mode for this instance. Empty means
+	// inherit; the effective mode is EffectiveRuntimeMode(service, instance).
+	RuntimeMode  RuntimeMode
 	ConfigJSON   json.RawMessage
 	ConfigSHA256 string
 	SecretJSON   json.RawMessage
@@ -247,11 +255,32 @@ func ManifestRuntimeMode(m ServiceManifest) (RuntimeMode, error) {
 
 func ValidateRuntimeMode(mode RuntimeMode) error {
 	switch mode {
-	case RuntimeModeLongRunning, RuntimeModeOnDemand:
+	case RuntimeModeLongRunning, RuntimeModeOnDemand, RuntimeModeScaleToZero:
 		return nil
 	default:
-		return fmt.Errorf("invalid runtime.mode %q: must be long-running or on-demand", mode)
+		return fmt.Errorf("invalid runtime.mode %q: must be long-running, on-demand, or scale-to-zero", mode)
 	}
+}
+
+// ValidateInstanceRuntimeMode accepts the empty override as "inherit the
+// Service mode" in addition to the two concrete modes.
+func ValidateInstanceRuntimeMode(mode RuntimeMode) error {
+	if mode == "" {
+		return nil
+	}
+	return ValidateRuntimeMode(mode)
+}
+
+// EffectiveRuntimeMode is the mode the supervisor and gateway must use for an
+// instance: its own override when set, otherwise the Service's mode.
+func EffectiveRuntimeMode(service Service, instance Instance) RuntimeMode {
+	if instance.RuntimeMode != "" {
+		return instance.RuntimeMode
+	}
+	if service.RuntimeMode == "" {
+		return RuntimeModeLongRunning
+	}
+	return service.RuntimeMode
 }
 
 func HashBytes(b []byte) string {

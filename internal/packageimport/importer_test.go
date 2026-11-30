@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1115,10 +1116,15 @@ func TestImporterRollsBackServiceDirWhenStoreCommitFails(t *testing.T) {
 	dataDir, s := openTestStore(t)
 	firstPkg := writeTestPackage(t, filepath.Join(t.TempDir(), "first"), `{"schema":"chaitin.octobus.service.v1","name":"echo-wrapper","proto":{"roots":["proto"],"files":["proto/echo.proto"]}}`)
 	imp := &Importer{DataDir: dataDir, Store: s}
+	// Build "never" keeps node_modules out of the picture, but the runtime tree
+	// is still shared, so package/ is a symlink into artifacts/runtimes. The
+	// marker has to live somewhere the rollback actually swaps, otherwise it
+	// lands in the shared tree and the assertion below passes without proving
+	// anything.
 	if _, err := imp.Import(ctx, Options{ServiceID: "echo", Source: firstPkg, Build: "never", Offline: true}); err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(dataDir, "artifacts/services/echo/package/rollback-marker.txt")
+	marker := filepath.Join(dataDir, "artifacts/services/echo/rollback-marker.txt")
 	writeTestFile(t, marker, "old", 0o644)
 
 	if err := s.Close(); err != nil {
@@ -1493,6 +1499,34 @@ func TestImporterRejectsBuildAlwaysForUploadedArchive(t *testing.T) {
 	}
 	if _, err := s.GetService(context.Background(), "echo"); err == nil {
 		t.Fatal("service was committed after uploaded archive build=always failure")
+	}
+}
+
+func TestImporterKeepsUploadedZipEntryExecutable(t *testing.T) {
+	dataDir, s := openTestStore(t)
+	pkg := writeTestPackage(t, t.TempDir(), `{"schema":"chaitin.octobus.service.v1","name":"echo-wrapper","proto":{"roots":["proto"],"files":["proto/echo.proto"]}}`)
+	zipPath := filepath.Join(t.TempDir(), "client-package.zip")
+	// MS-DOS creator host with Unix modes recorded.
+	writeZipPackageWithCreatorHost(t, zipPath, pkg, 0)
+
+	res, err := (&Importer{DataDir: dataDir, Store: s}).Import(context.Background(), Options{
+		ServiceID: "echo",
+		Source:    "client-upload:client-package.zip",
+		Upload:    &UploadedSource{Kind: UploadKindArchive, Path: zipPath},
+		Offline:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"package", "runtime"} {
+		entry := filepath.Join(dataDir, "artifacts", "services", "echo", name, filepath.FromSlash(res.Service.NodeEntry))
+		info, err := os.Stat(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o100 == 0 {
+			t.Fatalf("%s entry is not executable: mode %v", name, info.Mode().Perm())
+		}
 	}
 }
 
@@ -2251,7 +2285,7 @@ func TestTarGzUntarAndUnzipHelpers(t *testing.T) {
 		t.Fatalf("expected unsafe tgz path error, got %v", err)
 	}
 	unsafeZip := filepath.Join(dir, "unsafe.zip")
-	writeZipArchive(t, unsafeZip, "../escape.txt", "bad")
+	writeZipEntries(t, unsafeZip, zipEntry{name: "../escape.txt", body: "bad"})
 	if err := unzip(unsafeZip, filepath.Join(dir, "unsafe-zip-out")); err == nil || !strings.Contains(err.Error(), "unsafe archive path") {
 		t.Fatalf("expected unsafe zip path error, got %v", err)
 	}
@@ -2278,6 +2312,102 @@ func TestTarGzUntarAndUnzipHelpers(t *testing.T) {
 	}
 	if err := unzip(filepath.Join(dir, "missing.zip"), filepath.Join(dir, "missing-zip-out")); err == nil {
 		t.Fatal("expected missing zip error")
+	}
+}
+
+func TestUnzipKeepsPermissionBitsWithoutUnixCreatorHost(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		fat    = 0 << 8
+		os2    = 6 << 8
+		ntfs   = 11 << 8
+		unix   = 3 << 8
+		macos  = 19 << 8
+		dosDir = 0x10
+		dosRO  = 0x01
+	)
+	unixAttrs := func(mode os.FileMode) uint32 { return uint32(mode) << 16 }
+	zipPath := filepath.Join(dir, "package.zip")
+	writeZipEntries(t, zipPath,
+		zipEntry{name: "package/bin/", creator: fat, attrs: unixAttrs(0o755) | dosDir},
+		zipEntry{name: "package/bin/entry.js", creator: fat, attrs: unixAttrs(0o755), body: "#!/bin/sh\n"},
+		zipEntry{name: "package/service.json", creator: ntfs, attrs: unixAttrs(0o644), body: "{}"},
+		zipEntry{name: "package/private.txt", creator: unix, attrs: unixAttrs(0o600), body: "private"},
+		zipEntry{name: "package/docs/", creator: fat, attrs: dosDir},
+		zipEntry{name: "package/docs/readme.txt", creator: fat, attrs: 0x20, body: "readme"},
+		zipEntry{name: "package/docs/locked.txt", creator: fat, attrs: 0x21, body: "locked"},
+		// Nothing the owner can read counts as nothing recorded.
+		zipEntry{name: "package/bare.json", creator: unix, attrs: 0, body: "{}"},
+		zipEntry{name: "package/junk.txt", creator: fat, attrs: unixAttrs(0o001), body: "junk"},
+		zipEntry{name: "package/os2.txt", creator: os2, attrs: 0, body: "os2"},
+		// The read-only attribute counts whatever the host, like the mode it replaces.
+		zipEntry{name: "package/ro-unix.txt", creator: unix, attrs: dosRO, body: "ro"},
+		zipEntry{name: "package/ro-macos.txt", creator: macos, attrs: dosRO, body: "ro"},
+		zipEntry{name: "package/ro-os2.txt", creator: os2, attrs: dosRO, body: "ro"},
+		zipEntry{name: "package/ro-ntfs.txt", creator: ntfs, attrs: dosRO, body: "ro"},
+		// A directory gets the owner bits the import needs, and nothing beyond what was recorded.
+		zipEntry{name: "package/lib/", creator: fat, attrs: unixAttrs(0o644) | dosDir},
+		zipEntry{name: "package/lib/a.js", creator: fat, attrs: unixAttrs(0o644), body: "a"},
+		zipEntry{name: "package/private-dir/", creator: unix, attrs: unixAttrs(0o500)},
+		zipEntry{name: "package/private-dir/b.js", creator: unix, attrs: unixAttrs(0o600), body: "b"},
+		zipEntry{name: "package/readonly/", creator: unix, attrs: unixAttrs(0o555)},
+		zipEntry{name: "package/readonly/c.js", creator: unix, attrs: unixAttrs(0o644), body: "c"},
+	)
+	out := filepath.Join(dir, "out")
+	if err := unzip(zipPath, out); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		path string
+		mask os.FileMode
+		want os.FileMode
+	}{
+		{"package/bin/entry.js", 0o100, 0o100},
+		{"package/bin", 0o500, 0o500},
+		{"package/service.json", 0o111, 0},
+		{"package/service.json", 0o200, 0o200},
+		{"package/private.txt", 0o077, 0},
+		{"package/docs", 0o500, 0o500},
+		{"package/docs/readme.txt", 0o022, 0},
+		{"package/docs/readme.txt", 0o600, 0o600},
+		{"package/docs/locked.txt", 0o222, 0},
+		{"package/docs/locked.txt", 0o400, 0o400},
+		{"package/bare.json", 0o200, 0o200},
+		{"package/bare.json", 0o111, 0},
+		{"package/junk.txt", 0o111, 0},
+		{"package/junk.txt", 0o600, 0o600},
+		{"package/os2.txt", 0o400, 0o400},
+		{"package/ro-unix.txt", 0o222, 0},
+		{"package/ro-unix.txt", 0o400, 0o400},
+		{"package/ro-macos.txt", 0o222, 0},
+		{"package/ro-macos.txt", 0o400, 0o400},
+		{"package/ro-os2.txt", 0o222, 0},
+		{"package/ro-os2.txt", 0o400, 0o400},
+		{"package/ro-ntfs.txt", 0o222, 0},
+		{"package/ro-ntfs.txt", 0o400, 0o400},
+		{"package/lib", 0o700, 0o700},
+		{"package/lib", 0o055, 0o044},
+		{"package/lib/a.js", 0o400, 0o400},
+		{"package/private-dir", 0o500, 0o500},
+		{"package/private-dir", 0o077, 0},
+		{"package/private-dir/b.js", 0o077, 0},
+		{"package/readonly", 0o500, 0o500},
+		{"package/readonly", 0o200, 0o200},
+		{"package/readonly/c.js", 0o400, 0o400},
+	} {
+		path := filepath.Join(out, filepath.FromSlash(check.path))
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm() & check.mask; got != check.want {
+			t.Fatalf("%s: mode %04o, want %04o under mask %04o", check.path, info.Mode().Perm(), check.want, check.mask)
+		}
+		if !info.IsDir() {
+			if _, err := os.ReadFile(path); err != nil {
+				t.Fatalf("%s cannot be read back: %v", check.path, err)
+			}
+		}
 	}
 }
 
@@ -2423,6 +2553,12 @@ func writeTestPackage(t *testing.T, pkg, manifest string) string {
 	if err := os.MkdirAll(filepath.Join(pkg, "node_modules"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// npm pack drops an empty node_modules, and a packed package with neither
+	// node_modules nor declared dependencies installs at import time (npm
+	// refreshes the lockfile), which makes it unshareable. Give the fixture a
+	// carried entry so the packed form is shareable, matching multi-service
+	// fixtures and real packed service packages.
+	writeIgnoredServiceJSON(t, filepath.Join(pkg, "node_modules", "carried"))
 	if err := os.MkdirAll(filepath.Join(pkg, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -2667,6 +2803,13 @@ func writeTarGzPackage(t *testing.T, dst, src string) {
 
 func writeZipPackage(t *testing.T, dst, src string) {
 	t.Helper()
+	writeZipPackageWithCreatorHost(t, dst, src, 3)
+}
+
+// writeZipPackageWithCreatorHost is writeZipPackage with every entry's creator
+// host forced to creatorHost (the high byte of "version made by"; 3 is Unix).
+func writeZipPackageWithCreatorHost(t *testing.T, dst, src string, creatorHost uint16) {
+	t.Helper()
 	out, err := os.Create(dst)
 	if err != nil {
 		t.Fatal(err)
@@ -2684,6 +2827,7 @@ func writeZipPackage(t *testing.T, dst, src string) {
 			t.Fatal(err)
 		}
 		header.Name = name
+		header.CreatorVersion = header.CreatorVersion&0xff | creatorHost<<8
 		w, err := zw.CreateHeader(header)
 		if err != nil {
 			t.Fatal(err)
@@ -2729,7 +2873,14 @@ func writeTarArchive(t *testing.T, dst string, entries ...tarEntry) {
 	}
 }
 
-func writeZipArchive(t *testing.T, dst, name, body string) {
+type zipEntry struct {
+	name    string
+	body    string
+	creator uint16 // "version made by"; the high byte is the creator host
+	attrs   uint32 // external file attributes
+}
+
+func writeZipEntries(t *testing.T, dst string, entries ...zipEntry) {
 	t.Helper()
 	out, err := os.Create(dst)
 	if err != nil {
@@ -2738,12 +2889,15 @@ func writeZipArchive(t *testing.T, dst, name, body string) {
 	defer out.Close()
 	zw := zip.NewWriter(out)
 	defer zw.Close()
-	w, err := zw.Create(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte(body)); err != nil {
-		t.Fatal(err)
+	for _, entry := range entries {
+		header := &zip.FileHeader{Name: entry.name, Method: zip.Store, CreatorVersion: entry.creator, ExternalAttrs: entry.attrs}
+		w, err := zw.CreateHeader(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(entry.body)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -2774,4 +2928,53 @@ func hasImportProgressStage(events []ImportProgressEvent, stage string) bool {
 		}
 	}
 	return false
+}
+
+// The lock key must not depend on how the caller spells the data dir or on
+// whether it exists yet. importLockKey resolves the longest existing ancestor
+// and appends the missing tail, so `link/data` with `link -> real` and `data`
+// not yet created keys the same as the already-created `real/data` -- keying
+// the unresolved string instead would let two Importer values for the same
+// logical dir take different locks and run concurrently, exactly the staging
+// and commit corruption the lock exists to prevent. macOS /tmp symlinks to
+// /private/tmp, so the pair below really does resolve differently.
+func TestImportLockKeyStableAcrossDataDirCreation(t *testing.T) {
+	base := t.TempDir()
+	unresolved := filepath.Join(base, "link", "data")
+	if err := os.Symlink(base, filepath.Join(base, "link")); err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skip("symlink creation not permitted")
+		}
+		t.Fatal(err)
+	}
+	resolvedLink, err := filepath.EvalSymlinks(filepath.Join(base, "link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock A is taken while the data dir does not exist yet: its key resolves
+	// through the link and appends the missing tail. Lock B is taken after the
+	// dir exists, spelled through the resolved parent. Both must land on the
+	// same lock.
+	acquired := make(chan chan struct{}, 1)
+	go func() {
+		lock := importLock(unresolved)
+		lock <- struct{}{}
+		acquired <- lock
+	}()
+	lockA := <-acquired
+
+	created := filepath.Join(resolvedLink, "data")
+	if err := os.MkdirAll(created, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockB := importLock(created)
+	select {
+	case lockB <- struct{}{}:
+		close(lockA)
+		t.Fatal("lock B was free while lock A was still held: the two keyed differently")
+	default:
+	}
+	<-lockB // not held; receive to leave no token behind
+	close(lockA)
 }

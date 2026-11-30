@@ -41,6 +41,8 @@ By default, the daemon listens on a single port, `127.0.0.1:9000`. The admin API
 
 Service packages use the `long-running` runtime mode by default: after an instance is created or started, OctoBus launches a resident Node.js gRPC subprocess. A package can also declare `"runtime":{"mode":"on-demand"}` in `service.json`: such instances are not prestarted and do not store a PID or listen address. For each incoming request, OctoBus starts one short-lived `invoke` subprocess.
 
+A third mode, `scale-to-zero`, keeps a resident `serve` subprocess warm between calls: the first request starts it (concurrent first requests share one start), idle requests park it after `OCTOBUS_SCALE_TO_ZERO_IDLE_TTL` (default 15m), and the warm pool is capped at `OCTOBUS_SCALE_TO_ZERO_MAX_INSTANCES` (default 32, evicting the least recently used). A parked scale-to-zero instance keeps `enabled` and returns to `stopped`, so the next request warms it again. Set the mode per instance with `instance create/update --runtime-mode scale-to-zero`, or per package with `"runtime":{"mode":"scale-to-zero"}`. An instance may also override its service's mode at any time. The daemon reconciles real runtime processes against the store on a period (`OCTOBUS_RECONCILE_INTERVAL`, default 5m): on Linux, leaked serve processes are killed (attribution reads `/proc`); everywhere, stale rows are repaired and enabled long-running instances that died are restarted. An `instance create` against an existing instance converges its stored definition and never changes an operator's start/stop state -- use `instance start`/`stop` for that.
+
 ## Start The Daemon
 
 ### Install from npm
@@ -75,11 +77,29 @@ docker run --rm \
   -p 9000:9000 \
   -e OCTOBUS_BOOTSTRAP_ADMIN_TOKEN=... \
   -v octobus-data:/var/lib/octobus \
-  ghcr.io/chaitin/octobus:latest
+  docker.io/chaitin/octobus:latest
 ```
 
 The container listens on `0.0.0.0:9000` by default and stores daemon state under
 `/var/lib/octobus`.
+
+The image runs as the non-root `octobus` user. The named volume example above
+is already initialized with the correct ownership. If you use a host bind mount,
+create the directory first and make it writable by the container's `octobus`
+user before starting the daemon:
+
+```bash
+mkdir -p ./octobus-data
+# Replace <uid>:<gid> with the values used by the image:
+docker run --rm --entrypoint id docker.io/chaitin/octobus:latest -u octobus
+docker run --rm --entrypoint id docker.io/chaitin/octobus:latest -g octobus
+sudo chown -R <uid>:<gid> ./octobus-data
+
+docker run --rm \
+  -p 9000:9000 \
+  -v "$PWD/octobus-data:/var/lib/octobus" \
+  docker.io/chaitin/octobus:latest
+```
 
 ### Build from a checkout
 
@@ -251,6 +271,7 @@ Additional notes:
 - Use `service import --dry-run` to preview what an import would produce before applying it. The response carries `dry_run: true`, `update` (whether an existing service would be replaced), `existing_service` (the currently deployed service record, `null` when the import would create a new one — compare its `PackageSHA256` / `DescriptorSHA256` against the baseline you confirmed to detect that the deployed service changed in the meantime), and the service record a real import would commit, including the full `Methods` list, `DescriptorVersion`, `DescriptorSHA256`, `NodeEntry`, and `RuntimeMode`. Dry runs still fetch the source, apply the `--build` policy, and compile the descriptor, but they skip runtime dependency installation, never write `artifacts/services/<id>`, never update the service row, and never restart instances. Recursive dry runs return `services` plus `existing_service_ids`. Because a dry run restarts nothing, its `restarted_instances` is always empty; `would_restart_instances` lists the instances a real import would restart instead, per service for recursive runs. `--reinstall` only affects the skipped runtime dependency install, so it has no effect under `--dry-run` and the CLI says so when both flags are passed; `--offline` still applies to the dependency install that the build step performs. A dry run therefore still clones Git sources, runs the package's own lifecycle scripts (`prepack`/`prepare`/`build`), and only guarantees that daemon state does not change.
 - `instance` supports `list/get/update/delete/update-config/update-secret/start/stop/restart`. For `long-running` services, `create` starts the instance by default. Config can come from `--config`, `--config-json`, or stdin; secrets can come from `--secret`, `--secret-json`, or stdin.
 - `on-demand` instances keep the logical `enabled/running` state, but `start/stop/restart` and config updates with `--restart` return an error because the runtime mode does not support persistent runtime control.
+- `scale-to-zero` instances start cold (enabled, stopped, no process). The first request warms them; after `OCTOBUS_SCALE_TO_ZERO_IDLE_TTL` without traffic the daemon parks them back to `stopped` while keeping `enabled`. `start`/`stop`/`restart` work like `long-running`: `stop` marks the instance disabled until an explicit `start`.
 - `capset` supports `list/get/update/delete/add-instance/remove-instance`. You can also use `select-method` / `unselect-method` for precise method exposure control. `add-token/list-tokens/remove-token` manage access tokens.
 - `capset add-instance` accepts two positional arguments: capset id and instance id. The service is looked up from the instance record. By default, this command selects all methods and statically expands all current service methods at execution time. Use `--no-all-methods` to select methods later with `select-method`. The gRPC catalog includes selected unary and streaming methods; Connect RPC, MCP, and OpenAPI only include unary methods. Methods added by later service updates are not automatically exposed to existing capsets.
 
@@ -289,6 +310,20 @@ grpcurl -plaintext \
 ```
 
 Before forwarding to the backend Node instance, OctoBus strips `x-octobus-*` control metadata, except for `x-octobus-ext-*`, which is passed through. Business extension metadata should use the `x-octobus-ext-*` naming pattern, for example `x-octobus-ext-business-request-id` and `x-octobus-ext-username`, and is forwarded to the service package. The calculator example reads `x-octobus-ext-business-request-id` first and remains compatible with the older `x-business-request-id`. The gRPC gateway for long-running services supports unary, server streaming, client streaming, and bidirectional streaming. On-demand services only support unary invoke.
+
+HTTP header forwarding is disabled by default. To copy credentials into service metadata for MCP and Connect RPC, start the daemon with:
+
+```bash
+./bin/octobus serve --http-header-forward 'Authorization=x-octobus-ext-authorization'
+# Equivalent environment configuration:
+export OCTOBUS_HTTP_HEADER_FORWARD='Authorization=x-octobus-ext-authorization'
+```
+
+Repeat the flag or use comma-separated `SOURCE=TARGET` rules for multiple headers. An explicit flag overrides the environment variable; `--http-header-forward=` disables the rules. Names are case insensitive, targets must be nonempty `x-octobus-ext-*` names, `SOURCE` and `TARGET` must differ, and duplicate targets are rejected at startup. Rules copy all source values from the original HTTP headers before conversion to metadata: they overwrite client-supplied target values and clear the target when the source is absent. Rules always read the original headers and are not chained. The original header remains available for capset authentication. Rules apply only to MCP and Connect RPC HTTP requests and do not change gRPC metadata or log header values; gRPC clients should send `x-octobus-ext-*` metadata directly. A package can read the copied value with `ctx.getMetadata("x-octobus-ext-authorization")`.
+
+This feature only forwards headers; it does not authenticate credentials. Packages must validate forwarded credentials themselves when needed. Capset authentication continues to operate independently.
+
+Warning: when the capset requires a token, the forwarded value is that capset token and grants the package the capset's full capability. `/admin/*` and `/capsets/*` share the same public listener, so never forward admin or capset credentials to an untrusted package; the package could reuse them to call daemon APIs. Forward only headers the package is meant to see, and never log them.
 
 ### Connect RPC
 
@@ -546,7 +581,7 @@ go test ./tests/e2e -count=1
 
 End-to-end tests build the real `octobus` binary, start a real daemon, call the admin API through the CLI, and then verify the gRPC, Connect RPC, MCP, OpenAPI, and reflection endpoints.
 
-The default GitHub Actions CI is a lightweight validation: it checks public traces, Go formatting and vet, runs `go test ./cmd/... ./internal/...`, builds the binary, checks the OctoBus npm binary packages, and runs npm test/build/pack dry-run under `sdk`. Full `task test` and e2e remain local gates. OctoBus binary package publishing is triggered only by `v<version>` tag push builds, and the tag version must match `npm/octobus/package.json.version`. SDK publishing is triggered only by `sdk-v<version>` tag push builds, and the tag version must match `sdk/package.json.version`. Both npm publishing paths require the repository secret `NPM_TOKEN`.
+The default GitHub Actions CI is a lightweight validation: it checks public traces, Go formatting and vet, runs `go test ./cmd/... ./internal/...`, builds the binary, checks the OctoBus npm binary packages, and runs npm test/build/pack dry-run under `sdk`. Full `task test` and e2e remain local gates. OctoBus binary package publishing is triggered only by `v<version>` tag push builds, and the tag version must match `npm/octobus/package.json.version`. SDK publishing is triggered only by `sdk-v<version>` tag push builds, and the tag version must match `sdk/package.json.version`. Both npm publishing paths authenticate through npm trusted publishing over GitHub OIDC, so no npm token secret is required.
 
 ## Security And Compliance
 
