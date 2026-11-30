@@ -105,18 +105,17 @@ const nonNegativeInteger = (value, field) => {
   return number;
 };
 
-// Zhihu servers clamp out-of-range counts/limits instead of rejecting them, so
-// the service mirrors that behavior: values are clamped into [1, max].
-// proto3 decodes an omitted numeric field to 0, and 0 is never a valid Count or
-// Limit (the upstream clamps to >= 1), so treat 0 as "unset" and fall back to
-// the documented default instead of clamping it to 1.
+// Zhihu servers clamp out-of-range counts/limits instead of rejecting them:
+// values above `max` are truncated to `max`, while values <= 0 fall back to the
+// documented default. proto3 decodes an omitted numeric field to 0, so 0 must
+// mean "unset" rather than "one" for the service to mirror the upstream
+// defaults.
 const clampedPositiveInteger = (value, field, max, fallback) => {
-  const unset = value === undefined || value === null || value === '' || Number(value) === 0;
-  const number = Number(unset ? fallback : value);
+  const number = Number(value === undefined || value === null || value === '' ? fallback : value);
   if (!Number.isFinite(number)) {
     throw errorWithCode('INVALID_ARGUMENT', `${field} must be an integer`);
   }
-  return String(Math.max(1, Math.min(max, Math.trunc(number))));
+  return String(number <= 0 ? fallback : Math.max(1, Math.min(max, Math.trunc(number))));
 };
 
 const offsetParam = (value) => String(nonNegativeInteger(
@@ -170,16 +169,21 @@ export const buildHotListQuery = (request = {}) => ({
 
 // Question recommendations: the Open Platform distinguishes an absent Query
 // (recommend from the caller's profile) from an explicitly blank one (an
-// error), but a proto3 string cannot carry that distinction across the wire —
-// the runtime fills an omitted Query with "". Treat a trimmed-empty Query as
-// profile mode (omit the parameter) so profile recommendations work over
-// Connect/gRPC, and use a non-empty Query as the topic.
+// error). The proto declares both fields `optional` so presence survives the
+// wire: an absent Query keeps profile mode, while a present-but-blank Query is
+// rejected like the upstream 10001.
 export const buildQuestionRecommendationsQuery = (request = {}) => {
   const params = {
     Count: clampedPositiveInteger(request.count ?? request.Count, 'Count', 20, 5),
   };
-  const topic = asString(request.query ?? request.Query);
-  if (topic) params.Query = topic;
+  const rawQuery = request.query !== undefined ? request.query : request.Query;
+  if (rawQuery !== undefined) {
+    const topic = asString(rawQuery);
+    if (!topic) {
+      throw errorWithCode('INVALID_ARGUMENT', 'query must not be empty when provided');
+    }
+    params.Query = topic;
+  }
   return params;
 };
 

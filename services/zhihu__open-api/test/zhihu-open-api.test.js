@@ -111,6 +111,11 @@ test('ZhihuSearch requires a non-empty Query and clamps Count', async () => {
   const calls2 = [];
   await handlers[METHODS.ZHIHU_SEARCH](context([response(okData({}))], { query: 'x', count: 0 }, calls2));
   assert.match(calls2[0].url, /Count=10/);
+
+  // Negative counts also fall back to the documented default upstream.
+  const calls3 = [];
+  await handlers[METHODS.ZHIHU_SEARCH](context([response(okData({}))], { query: 'x', count: -5 }, calls3));
+  assert.match(calls3[0].url, /Count=10/);
 });
 
 test('GlobalSearch includes SearchDB default and optional Filter', async () => {
@@ -157,6 +162,13 @@ test('GetHotList clamps Limit and returns Data', async () => {
   const calls3 = [];
   await handlers[METHODS.GET_HOT_LIST](context([response(okData({}))], { limit: 0 }, calls3));
   assert.equal(calls3[0].url, 'https://developer.zhihu.com/api/v1/content/hot_list?Limit=30');
+
+  const calls4 = [];
+  await handlers[METHODS.GET_HOT_LIST](context([response(okData({}))], { limit: -5 }, calls4));
+  assert.equal(calls4[0].url, 'https://developer.zhihu.com/api/v1/content/hot_list?Limit=30');
+
+  // A positive fraction truncates to an integer but never below 1.
+  assert.deepEqual(_test.buildHotListQuery({ limit: 0.5 }), { Limit: '1' });
 });
 
 test('GetQuota builds the APIIDs query and returns the array Data', async () => {
@@ -208,13 +220,28 @@ test('GetQuestionRecommendations covers profile and topic modes and clamps Count
     'https://developer.zhihu.com/api/v1/user/question_recommendations?Count=20&Query=%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD',
   );
 
-  // A blank/omitted Query is profile mode, not an error: proto3 cannot carry
-  // the absent-vs-empty distinction, and the runtime fills omitted strings with "".
+  // An omitted Query is profile mode; an explicitly blank Query is rejected
+  // like the upstream 10001 (the proto marks it `optional` so presence survives
+  // the wire).
   assert.deepEqual(_test.buildQuestionRecommendationsQuery({}), { Count: '5' });
-  assert.deepEqual(_test.buildQuestionRecommendationsQuery({ query: '   ' }), { Count: '5' });
+  assert.throws(
+    () => _test.buildQuestionRecommendationsQuery({ query: '' }),
+    /query must not be empty when provided/,
+  );
+  assert.throws(
+    () => _test.buildQuestionRecommendationsQuery({ query: '   ' }),
+    /query must not be empty when provided/,
+  );
   assert.deepEqual(_test.buildQuestionRecommendationsQuery({ Query: ' x ' }), { Count: '5', Query: 'x' });
   // count 0 is a proto3 default, so it falls back to 5 rather than clamping to 1.
   assert.deepEqual(_test.buildQuestionRecommendationsQuery({ count: 0 }), { Count: '5' });
+  // Negative counts also fall back to 5 upstream.
+  assert.deepEqual(_test.buildQuestionRecommendationsQuery({ count: -1 }), { Count: '5' });
+
+  await assert.rejects(
+    handlers[METHODS.GET_QUESTION_RECOMMENDATIONS](context([], { query: '  ' })),
+    (error) => error.code === grpcStatus.INVALID_ARGUMENT && /query must not be empty when provided/.test(error.message),
+  );
 });
 
 test('GetQuestionAnswers requires a question URL and pages the answers', async () => {
@@ -237,6 +264,16 @@ test('GetQuestionAnswers requires a question URL and pages the answers', async (
   const calls2 = [];
   await handlers[METHODS.GET_QUESTION_ANSWERS](context([response(okData({}))], { questionUrl: 'https://www.zhihu.com/question/9', offset: 40, limit: 99 }, calls2));
   assert.match(calls2[0].url, /Offset=40&Limit=50$/);
+
+  // 0 and negative limits fall back to the documented default of 20.
+  assert.deepEqual(
+    _test.buildQuestionAnswersQuery({ question_url: 'https://www.zhihu.com/question/9', limit: 0 }),
+    { QuestionUrl: 'https://www.zhihu.com/question/9', Offset: '0', Limit: '20' },
+  );
+  assert.deepEqual(
+    _test.buildQuestionAnswersQuery({ question_url: 'https://www.zhihu.com/question/9', limit: -5 }),
+    { QuestionUrl: 'https://www.zhihu.com/question/9', Offset: '0', Limit: '20' },
+  );
 
   await assert.rejects(
     handlers[METHODS.GET_QUESTION_ANSWERS](context([], {})),
