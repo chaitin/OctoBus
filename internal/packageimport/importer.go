@@ -1995,6 +1995,30 @@ func untarGz(src, dst string) error {
 	}
 }
 
+// Unix permission bits recorded in the external attributes are honored whatever
+// the creator host, as long as the owner can read the entry; directories also get owner rwx.
+func zipEntryPerm(h *zip.FileHeader) fs.FileMode {
+	unix := fs.FileMode(h.ExternalAttrs>>16) & 0o777
+	if unix&0o400 == 0 {
+		// Nothing the owner can read counts as nothing recorded.
+		unix = 0
+	}
+	if h.FileInfo().IsDir() {
+		if unix == 0 {
+			return 0o755
+		}
+		return unix | 0o700
+	}
+	switch {
+	case unix != 0:
+		return unix
+	case h.ExternalAttrs&1 != 0:
+		return 0o444
+	default:
+		return 0o644
+	}
+}
+
 func unzip(src, dst string) error {
 	r, err := zip.OpenReader(src)
 	if err != nil {
@@ -2008,7 +2032,7 @@ func unzip(src, dst string) error {
 		}
 		target := filepath.Join(dst, clean)
 		if file.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, file.Mode().Perm()); err != nil {
+			if err := os.MkdirAll(target, zipEntryPerm(&file.FileHeader)); err != nil {
 				return err
 			}
 			continue
@@ -2020,7 +2044,7 @@ func unzip(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, file.Mode().Perm())
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, zipEntryPerm(&file.FileHeader))
 		if err != nil {
 			_ = in.Close()
 			return err

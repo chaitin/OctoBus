@@ -80,6 +80,8 @@ local directory 和 HTTPS Git source 会按 `--build=auto|always|never` 决定�
 
 客户端上传的目录和 `npm:` local directory 在 daemon staging 中按 local directory 规则处理，可以按 build policy 构建并最终保存为 `npm pack` 产物。客户端上传的 `.tgz` / `.tar.gz` / `.zip` 按 local archive 规则处理，视为已发布 artifact，不重新构建；对上传 archive 使用 `--build=always` 会失败。
 
+解压 zip 时，entry 在 external attributes 高 16 位记录的 Unix 权限位随文件落地，不依赖 `version made by` 标注的 creator host，并与 tar 一样受进程 umask 影响。只有 owner 可读的记录值会被采用：文件按记录值落地；目录在此基础上补齐 owner `rwx`，因为导入要在目录内创建子条目。没有可用记录值时，文件按 `0644` 创建（带 MS-DOS 只读属性时 `0444`），目录按 `0755` 创建。目录的记录值只在该目录条目先于其子条目出现时生效。
+
 上传来源写入 SQLite 的 `package_source` 时使用 `client-upload:<basename>`，可附加 `//service-root` 或 recursive import 发现到的 service root，例如 `client-upload:platform-services//gitlab-wrapper`。OctoBus 不把客户端绝对路径或 daemon 上传临时路径写入 SQLite、admin API 响应或 CLI 输出。
 
 OctoBus 对 package artifact 计算 sha256，并把 hash 写入 SQLite。
