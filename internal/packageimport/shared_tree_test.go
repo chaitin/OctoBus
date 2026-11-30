@@ -391,6 +391,63 @@ func TestRuntimeTreeKeyIncludesNodeModulesFingerprint(t *testing.T) {
 	}
 }
 
+// A tree published under a retired key version is still on disk after an upgrade;
+// an import must not link to it, or the build change that rotated the version never lands.
+func TestImportDoesNotReuseTreePublishedUnderRetiredKey(t *testing.T) {
+	ctx := context.Background()
+	dataDir, s := openTestStore(t)
+	pkg := writeTestPackage(t, t.TempDir(), `{"schema":"chaitin.octobus.service.v1","name":"echo-wrapper","proto":{"roots":["proto"],"files":["proto/echo.proto"]}}`)
+	zipPath := filepath.Join(t.TempDir(), "client-package.zip")
+	writeZipPackageWithCreatorHost(t, zipPath, pkg, 0)
+	imp := &Importer{DataDir: dataDir, Store: s}
+	opts := Options{ServiceID: "echo", Source: "client-upload:client-package.zip", Upload: &UploadedSource{Kind: UploadKindArchive, Path: zipPath}, Offline: true}
+	if _, err := imp.Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := imp.prepareSource(ctx, opts, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := mustRuntimeTreeKey(t, prepared, opts)
+	retired, err := treeKey("v1", prepared, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current == retired {
+		t.Fatal("the retired key version must not be the current one")
+	}
+	// Stand in for a tree the previous version published: parked under the
+	// retired key, with the entry mode that version left behind.
+	storeDir := sharedTreesDir(dataDir)
+	if err := os.Rename(filepath.Join(storeDir, current), filepath.Join(storeDir, retired)); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join("bin", "echo.js")
+	if err := os.Chmod(filepath.Join(storeDir, retired, entry), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := imp.Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"package", "runtime"} {
+		target, err := os.Readlink(filepath.Join(dataDir, "artifacts", "services", "echo", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Base(target) != current {
+			t.Fatalf("%s links to %s, want the rebuilt tree %s", name, filepath.Base(target), current)
+		}
+	}
+	info, err := os.Stat(filepath.Join(storeDir, current, entry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("rebuilt entry is not executable: mode %v", info.Mode().Perm())
+	}
+}
+
 // The fingerprint is recomputed on every import, so it has to be stable across
 // runs. copyDir preserves permission bits but not mtimes, so anything derived
 // from mtimes would differ each time and the shared tree would never be reused.

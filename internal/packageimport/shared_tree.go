@@ -116,15 +116,23 @@ func ServiceArtifactDir(dataDir, serviceID string) string {
 // were carried in from the build. Two imports can share an artifact hash yet
 // differ in RuntimeNodeModulesDir, and both --offline and --reinstall change
 // what npm install produces. A key collision would silently serve one service
-// another service's dependencies, so every input is folded in here.
+// another service's dependencies, so every input is folded in here. The leading
+// version covers the build itself: a change that alters the tree a given input
+// produces must rotate it, or trees published before the change keep being
+// served.
 func runtimeTreeKey(prepared preparedSource, opts Options) (string, error) {
+	return treeKey("v2", prepared, opts)
+}
+
+// treeKey derives the key under an explicit version, as tests do for a retired one.
+func treeKey(version string, prepared preparedSource, opts Options) (string, error) {
 	fingerprint, err := nodeModulesFingerprint(prepared.RuntimeNodeModulesDir)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
 	for _, part := range []string{
-		"v1",
+		version,
 		prepared.PackageSHA256,
 		strconv.FormatBool(opts.Offline),
 		strconv.FormatBool(opts.Reinstall),
