@@ -1,0 +1,37 @@
+# 私聊固定消息 -> 紧随图片 -> Apple Vision OCR -> 批次导入
+# 使用合成测试图和假 DingTalk ID；不发送消息、不写万众/钉钉业务数据。
+
+$ octobus attribution --state /tmp/attribution.json --now 2026-12-09T01:00:00Z \
+    ingest \
+    --profile internal/businessattribution/testdata/ingress-profile.json \
+    --ingress-state /tmp/ingress.json \
+    --event internal/businessattribution/testdata/private-trigger-event.json
+armed: waiting for the immediately following image
+
+$ octobus attribution --state /tmp/attribution.json --now 2026-12-09T01:00:00Z \
+    ingest \
+    --profile internal/businessattribution/testdata/ingress-profile.json \
+    --ingress-state /tmp/ingress.json \
+    --event internal/businessattribution/testdata/private-image-event.json \
+    --image internal/businessattribution/testdata/ocr-table.png
+imported batch wang-jiumei-20261209-273d76f8cb (2 rows) from apple-vision
+
+$ octobus attribution --state /tmp/attribution.json \
+    show --batch wang-jiumei-20261209-273d76f8cb
+
+source:
+  trigger_message_id: fixture-trigger-message
+  image_message_id: fixture-image-message
+  image_sequence: 2
+  image_ref: sha256:ad4568b470dba95612b945327f217fb283ecd91a6723308a20cb9796a17dbecb
+
+ocr_engine: apple-vision
+
+1 渗透检查 / 江苏嘉玖信息科技有限公司 -> 负责人程健 / 建议销售孙奇 / confidence 1.0
+2 无锋AI测试 / 浙江众成科技有限公司 -> 负责人郑珺 / 建议销售程弯 / confidence 0.5
+
+# 安全边界：
+# - 固定消息必须来自授权私聊 sender，且下一事件必须是同一 sender 的图片
+# - 任何插入文字、其他截图、超时或重复事件都会使 pending 失效
+# - 表格必须出现序号/区域/项目/伙伴表头；缺号、重号、字段缺失即拒绝
+# - access token、download code、client secret 不进入审计状态

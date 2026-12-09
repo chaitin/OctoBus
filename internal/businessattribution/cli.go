@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,9 +25,9 @@ func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "attribution",
 		Short: "Run the dry-run order attribution workflow",
-		Long: "Import Wang Jiumei batches, validate OCR, route owners, render unsent group messages, " +
-			"ingest manager replies, prepare one reminder, and generate the Shujian confirmation package. " +
-			"All external receive/send adapters are disabled.",
+		Long: "Ingest authorized Wang Jiumei private DingTalk callbacks, require the immediately following image, " +
+			"download and OCR it, validate routes, render unsent group messages, ingest manager replies, prepare one reminder, " +
+			"and generate the Shujian confirmation package. All external send adapters remain disabled.",
 	}
 	cmd.PersistentFlags().StringVar(&opts.statePath, "state", ".state/business-attribution.json", "local private JSON state path")
 	cmd.PersistentFlags().BoolVar(&opts.json, "json", false, "print machine-readable JSON")
@@ -34,6 +35,7 @@ func NewCommand() *cobra.Command {
 
 	cmd.AddCommand(
 		importCommand(opts),
+		ingressCommand(opts),
 		generateCommand(opts),
 		replyCommand(opts),
 		remindCommand(opts),
@@ -79,6 +81,141 @@ func importCommand(opts *cliOptions) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&inputPath, "input", "", "JSON batch fixture path")
 	_ = cmd.MarkFlagRequired("input")
+	return cmd
+}
+
+func ingressCommand(opts *cliOptions) *cobra.Command {
+	var profilePath, eventPath, rawPath, imagePath, ingressStatePath string
+	cmd := &cobra.Command{
+		Use:   "ingest",
+		Short: "Ingest one private DingTalk event and OCR the immediately following image",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			profileRaw, err := os.ReadFile(profilePath)
+			if err != nil {
+				return fmt.Errorf("read ingress profile: %w", err)
+			}
+			var profile IngressProfile
+			if err := decodeStrictJSON(profileRaw, &profile); err != nil {
+				return fmt.Errorf("decode ingress profile: %w", err)
+			}
+			var event PrivateMessageEvent
+			if eventPath != "" {
+				eventRaw, err := os.ReadFile(eventPath)
+				if err != nil {
+					return fmt.Errorf("read ingress event: %w", err)
+				}
+				if err := decodeStrictJSON(eventRaw, &event); err != nil {
+					return fmt.Errorf("decode ingress event: %w", err)
+				}
+			} else {
+				eventRaw, err := os.ReadFile(rawPath)
+				if err != nil {
+					return fmt.Errorf("read DingTalk raw event: %w", err)
+				}
+				event, err = ParseDingTalkPrivateEvent(eventRaw, time.Time{})
+				if err != nil {
+					return err
+				}
+			}
+			ingressState, err := LoadIngressState(ingressStatePath)
+			if err != nil {
+				return err
+			}
+			engine, err := loadEngine(opts)
+			if err != nil {
+				return err
+			}
+			imageDir := strings.TrimSpace(profile.ImageDir)
+			if imageDir == "" {
+				imageDir = filepath.Join(filepath.Dir(ingressStatePath), "images")
+			}
+			maxBytes := profile.MaxImageBytes
+			if maxBytes <= 0 {
+				maxBytes = DefaultMaxImageBytes
+			}
+			var downloader ImageDownloader
+			if imagePath != "" {
+				downloader = LocalImageDownloader{Path: imagePath, ImageDir: imageDir, MaxBytes: maxBytes}
+			} else {
+				downloader = &DingTalkImageDownloader{
+					ClientID:     os.Getenv("DINGTALK_CLIENT_ID"),
+					ClientSecret: os.Getenv("DINGTALK_CLIENT_SECRET"),
+					RobotCode:    os.Getenv("DINGTALK_ROBOT_CODE"),
+					ImageDir:     imageDir,
+					MaxBytes:     maxBytes,
+				}
+			}
+			ocrTimeout := time.Duration(profile.OCRTimeoutSeconds) * time.Second
+			ingress := &PrivateBatchIngress{
+				Config:     profile.IngressConfig,
+				State:      ingressState,
+				Downloader: downloader,
+				OCR:        CommandOCRProvider{Command: profile.OCRCommand, Timeout: ocrTimeout},
+				Table:      profile.Table,
+				Now:        engine.Now,
+			}
+			result, handleErr := ingress.Handle(cmd.Context(), event)
+			if handleErr != nil {
+				if saveErr := SaveIngressState(ingressStatePath, ingress.State); saveErr != nil {
+					return fmt.Errorf("%v; save ingress state: %w", handleErr, saveErr)
+				}
+				return handleErr
+			}
+			var batch *Batch
+			var draft *BatchDraft
+			if result.Outcome == IngressImageAccepted {
+				draft = result.BatchDraft
+				input, err := AssembleImportInput(cmd.Context(), *draft, profile.BatchProfile, StaticSuggestionResolver{Rules: profile.SalesSuggestions})
+				if err != nil {
+					if saveErr := SaveIngressState(ingressStatePath, ingress.State); saveErr != nil {
+						return fmt.Errorf("%v; save ingress state: %w", err, saveErr)
+					}
+					return err
+				}
+				batch, err = engine.ImportBatch(input)
+				if err != nil {
+					if saveErr := SaveIngressState(ingressStatePath, ingress.State); saveErr != nil {
+						return fmt.Errorf("%v; save ingress state: %w", err, saveErr)
+					}
+					return err
+				}
+				if err := SaveState(opts.statePath, engine.State); err != nil {
+					return err
+				}
+			}
+			if err := SaveIngressState(ingressStatePath, ingress.State); err != nil {
+				return err
+			}
+			if result.Outcome == IngressRejected {
+				return workflowError(CodeIngressRejected, "private image ingress rejected the event", result.Reason)
+			}
+			if opts.json {
+				return writeJSON(cmd.OutOrStdout(), struct {
+					Outcome IngressOutcome `json:"outcome"`
+					Batch   *Batch         `json:"batch,omitempty"`
+					Draft   *BatchDraft    `json:"batch_draft,omitempty"`
+				}{Outcome: result.Outcome, Batch: batch, Draft: draft})
+			}
+			switch result.Outcome {
+			case IngressArmed:
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), "armed: waiting for the immediately following image")
+			case IngressImageAccepted:
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "imported batch %s (%d rows) from %s\n", batch.ID, len(batch.Rows), draft.OCREngine)
+			case IngressIgnored:
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "ignored: %s\n", result.Reason)
+			}
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&profilePath, "profile", "", "private ingress/OCR profile JSON")
+	cmd.Flags().StringVar(&eventPath, "event", "", "normalized private message event JSON")
+	cmd.Flags().StringVar(&rawPath, "dingtalk-raw", "", "raw authorized DingTalk callback JSON")
+	cmd.Flags().StringVar(&imagePath, "image", "", "local image path for manual/dry-run ingestion")
+	cmd.Flags().StringVar(&ingressStatePath, "ingress-state", ".state/business-attribution-ingress.json", "private ingress state path")
+	_ = cmd.MarkFlagRequired("profile")
+	cmd.MarkFlagsOneRequired("event", "dingtalk-raw")
+	cmd.MarkFlagsMutuallyExclusive("event", "dingtalk-raw")
 	return cmd
 }
 

@@ -60,17 +60,21 @@ func SaveState(path string, state *State) error {
 		return workflowError(CodeStateInvalid, "cannot save nil attribution state")
 	}
 	state.SchemaVersion = StateSchemaVersion
-	raw, err := json.MarshalIndent(state, "", "  ")
+	return savePrivateJSON(path, state)
+}
+
+func savePrivateJSON(path string, value any) error {
+	raw, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode attribution state: %w", err)
+		return fmt.Errorf("encode private JSON state: %w", err)
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create attribution state dir: %w", err)
+		return fmt.Errorf("create private state dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, ".business-attribution-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create attribution state temp file: %w", err)
+		return fmt.Errorf("create private state temp file: %w", err)
 	}
 	tmpName := tmp.Name()
 	cleanup := func() {
@@ -79,23 +83,23 @@ func SaveState(path string, state *State) error {
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		cleanup()
-		return fmt.Errorf("chmod attribution state: %w", err)
+		return fmt.Errorf("chmod private state: %w", err)
 	}
 	if _, err := tmp.Write(raw); err != nil {
 		cleanup()
-		return fmt.Errorf("write attribution state: %w", err)
+		return fmt.Errorf("write private state: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
-		return fmt.Errorf("sync attribution state: %w", err)
+		return fmt.Errorf("sync private state: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("close attribution state: %w", err)
+		return fmt.Errorf("close private state: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace attribution state: %w", err)
+		return fmt.Errorf("replace private state: %w", err)
 	}
 	return nil
 }

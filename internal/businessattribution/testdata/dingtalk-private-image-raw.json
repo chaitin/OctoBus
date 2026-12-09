@@ -1,0 +1,11 @@
+{
+  "msgtype": "picture",
+  "msgId": "fixture-raw-image",
+  "conversationId": "fixture-private-wang-jiumei",
+  "conversationType": "1",
+  "senderStaffId": "fixture-wang-jiumei",
+  "senderNick": "王珺梅",
+  "content": "{\"downloadCode\":\"fixture-download-code\",\"pictureDownloadCode\":\"fixture-picture-code\"}",
+  "robotCode": "fixture-robot-code",
+  "createAt": 1796778002000
+}

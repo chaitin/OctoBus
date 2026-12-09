@@ -180,7 +180,7 @@ func TestSaveStateRenameFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := SaveState(destination, NewState())
-	if err == nil || !strings.Contains(err.Error(), "replace attribution state") {
+	if err == nil || !strings.Contains(err.Error(), "replace private state") {
 		t.Fatalf("rename failure err=%v", err)
 	}
 }

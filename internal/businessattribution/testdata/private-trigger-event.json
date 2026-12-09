@@ -1,0 +1,13 @@
+{
+  "event_id": "fixture-trigger-event",
+  "provider": "dingtalk-stream",
+  "conversation_id": "fixture-private-wang-jiumei",
+  "private": true,
+  "sender_id": "fixture-wang-jiumei",
+  "sender_name": "王珺梅",
+  "message_id": "fixture-trigger-message",
+  "ordinal": 1,
+  "message_type": "text",
+  "text": "束箭师傅好，当前有【2】个万众订单未确认业绩归属销售，麻烦方便的时候确认一下，明细见下图",
+  "received_at": "2026-12-09T01:00:00Z"
+}

@@ -18,6 +18,7 @@ const (
 	CodeUnresolved       = "unresolved_rows"
 	CodeExternalDisabled = "external_disabled"
 	CodeStateInvalid     = "state_invalid"
+	CodeIngressRejected  = "ingress_rejected"
 )
 
 // WorkflowError carries a stable machine-readable code and human-readable

@@ -1,0 +1,13 @@
+{
+  "msgtype": "text",
+  "msgId": "fixture-raw-trigger",
+  "conversationId": "fixture-private-wang-jiumei",
+  "conversationType": "1",
+  "senderStaffId": "fixture-wang-jiumei",
+  "senderNick": "王珺梅",
+  "text": {
+    "content": "束箭师傅好，当前有【2】个万众订单未确认业绩归属销售，麻烦方便的时候确认一下，明细见下图"
+  },
+  "robotCode": "fixture-robot-code",
+  "createAt": 1796778000000
+}

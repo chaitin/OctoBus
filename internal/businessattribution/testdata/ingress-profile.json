@@ -1,0 +1,95 @@
+{
+  "ingress": {
+    "authorized_sender_ids": [
+      "fixture-wang-jiumei"
+    ],
+    "authorized_private_conversation_ids": [
+      "fixture-private-wang-jiumei"
+    ],
+    "group_conversation_id": "fixture-group-attribution",
+    "trigger_ttl_seconds": 60,
+    "minimum_ocr_confidence": 0.5
+  },
+  "ocr_table": {
+    "columns": [
+      {
+        "key": "seq",
+        "header": "序号"
+      },
+      {
+        "key": "region",
+        "header": "区域"
+      },
+      {
+        "key": "project",
+        "header": "项目"
+      },
+      {
+        "key": "partner",
+        "header": "伙伴"
+      }
+    ]
+  },
+  "ocr_command": [
+    "/usr/bin/swift",
+    "scripts/business-attribution/apple_vision_ocr.swift"
+  ],
+  "ocr_timeout_seconds": 30,
+  "image_dir": ".state/business-attribution/images",
+  "max_image_bytes": 20971520,
+  "batch_profile": {
+    "partner_master": [
+      {
+        "full_name": "江苏嘉玖信息科技有限公司",
+        "manager": "程健"
+      },
+      {
+        "full_name": "浙江众成科技有限公司",
+        "manager": "郑珺"
+      }
+    ],
+    "follow_ups": [],
+    "people": [
+      {
+        "name": "程健",
+        "dingtalk_id": "fixture-user-cheng-jian"
+      },
+      {
+        "name": "郑珺",
+        "dingtalk_id": "fixture-user-zheng-jun"
+      },
+      {
+        "name": "吴大俊",
+        "dingtalk_id": "fixture-user-wu-dajun"
+      },
+      {
+        "name": "安金彪",
+        "dingtalk_id": "fixture-user-an-jinbiao"
+      }
+    ],
+    "policy": {
+      "minimum_ocr_confidence": 0.5,
+      "claimer_names": [
+        "程健",
+        "吴大俊"
+      ],
+      "claim_reply_suffix": "由我确认"
+    }
+  },
+  "sales_suggestions": [
+    {
+      "partner": "江苏嘉玖信息科技有限公司",
+      "project": "渗透检查",
+      "sales": "孙奇",
+      "source": "wanzhong_order_readonly_fixture",
+      "evidence": "仅用于 ingress/OCR 调试；生产必须由万众只读查询提供"
+    },
+    {
+      "partner": "浙江众成科技有限公司",
+      "project": "无锋AI测试",
+      "sales": "程弯",
+      "source": "wanzhong_order_readonly_fixture",
+      "evidence": "仅用于 ingress/OCR 调试；生产必须由万众只读查询提供"
+    }
+  ]
+}

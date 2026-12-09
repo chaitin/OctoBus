@@ -1,6 +1,6 @@
 # 业绩归属待确认订单 Dry-run Runbook
 
-本 runbook 对应 `octobus attribution` 第一期实现。它只做确定性校验、路由、消息草稿、回复状态机、催办草稿和束箭确认包生成；**不接收真实钉钉消息、不发送真实群消息、不私聊王珺梅、不写万众或钉钉业务数据**。
+本 runbook 对应 `octobus attribution` 当前实现。它支持导入授权的王珺梅私聊原始 DingTalk callback、严格校验固定消息后的下一张图片、官方图片下载、Apple Vision/命令式 OCR、表格字段校验，以及后续的负责人路由、消息草稿、回复状态机、催办和束箭确认包。**仍然不发送真实群消息、不私聊王珺梅、不写万众或钉钉业务数据**。
 
 ## 1. 当前边界与现有入口
 
@@ -12,22 +12,24 @@
 | 能力 | 现有入口 | 第一期接法 |
 |---|---|---|
 | 王珺梅私聊固定消息 | `services/openclaw__integration/src/dingtalk.js` 的 Stream callback、`extractDingTalkText`、`privateAllowFrom` | 由窄入站适配器只转发精确匹配的固定消息；核心再次校验发送人、私聊和原文 |
-| 紧随其后的明细图 | 当前桥接只提取 text/richText，图片消息因为没有文本会在 `if (!text) return` 处被丢弃 | **现有缺口**；需要桥接增加“固定触发消息后仅接受下一张图片”的短 TTL 状态和受控图片下载/OCR |
+| 紧随其后的明细图 | 现有桥接 callback 中的 `msgtype=picture` 与 `pictureDownloadCode/downloadCode` | `octobus attribution ingest --dingtalk-raw` 接入；短 TTL、下一事件相邻性和 sender/conversation 白名单在核心内校验 |
+| 图片下载 | DingTalk 官方 `oauth2/accessToken` + `robot/messageFiles/download` | `DingTalkImageDownloader` 下载到 0700 私有目录并记录 SHA256，不在状态中保存 token 或 download code |
+| OCR | Apple Vision 或外部 OCR 命令 | 内置 `scripts/business-attribution/apple_vision_ocr.swift`；也可通过 profile 的 `ocr_command` 注入其他引擎；表格头/序号/字段/置信度不完整时 fail closed |
 | 群消息读取 | 同一 `dingtalk.js` 的 Stream callback、可信群白名单、`msgId`/`conversationId`/引用消息字段 | 只把可信群文本 callback 交给 `IngestGroupReply`；多活跃批次必须带 `quotedMessageId` |
 | DWS 发送 | 同一 `dingtalk.js` 的 `runDws(... "chat", "message", "send", "--group", ...)` | 第一期 `DisabledExternalAdapter`，只生成 `Sendable` 草稿，不调用 DWS |
 | 伙伴固定负责人 | `/内部数据/伙伴名全称.csv`、`sync_name_masters.py`、`name-master-index.json` | 作为精确全称主数据输入；核心只做 exact match，不用模糊/裸序号猜测 |
 | 最近跟进人 | 日报/听记沟通索引、CRM 跟进记录 | 仅在伙伴固定负责人不可用时作为兜底输入 |
 | 万众订单建议销售 | `services/local__cli-toolbox` 只读白名单、`query_order_flow.py` / 万众只读 API | 作为带来源和证据的建议销售输入；第一期 CLI 从 fixture 导入，不自行调用生产接口 |
 
-### 最小可行图片接入方案
+### 私聊图片与 OCR 接入流程
 
-1. 只对授权的王珺梅私聊开启一个内存 pending 状态，不扫描会话历史或其他截图。
-2. 收到完全匹配的固定消息时，记录 `triggerMessageId`、会话、发送者、会话序号和时间，并 arm 一个短 TTL（建议 ≤ 60 秒）。
-3. 只接受同一会话、同一发送者、`imageSequence == triggerSequence + 1` 的下一张图片；其他图片立即丢弃并使 pending 失效。
-4. 通过现有钉钉 Stream 授权链路下载该图片到临时私有目录，调用受控 OCR；OCR 返回每个字段的置信度和未知字段。
-5. OCR 缺号、重号、字段空白、未知字段或低于阈值时 fail closed，不生成批次。
-6. 用现有只读万众订单查询补 `suggested_sales`、`suggestion_source`、`suggestion_evidence`，然后调用核心 `ImportBatch`。
-7. 外部图片下载、OCR、订单补全和 DWS 发送都应作为窄适配器注入；默认适配器必须保持 disabled。
+1. 现有授权桥接把原始 callback JSON 交给 `octobus attribution ingest --dingtalk-raw FILE`；核心只接受 `conversationType=1`、授权 sender ID、王珺梅姓名和授权私聊会话。
+2. 精确匹配固定消息后，ingress state 记录 trigger message、会话、sender、事件序号和短 TTL，不读取会话历史。
+3. 下一个同一会话/同一 sender 的事件必须正好是图片且序号连续；任何文字、其他截图、错误 sender 或超时事件都会使 pending 失效。
+4. `DingTalkImageDownloader` 使用官方 access token API 和 robot message file API 下载图片，限制大小、验证图片 magic、保存到私有目录并计算 SHA256。
+5. OCR 命令返回带文本框坐标、文本和置信度的 JSON。内置 Apple Vision 脚本在本机可用；其他 OCR 引擎按同一 JSON 协议接入。
+6. `ExtractTable` 要求明确出现 `序号/区域/项目/伙伴` 表头，逐行校验序号、完整字段、置信度和未知表头；缺号、重号、标题/工具栏识别异常都 fail closed。
+7. 生产建议销售由 `SalesSuggestionResolver` 接入现有万众只读查询；测试 profile 中的静态规则只用于 dry-run，不会自动写入业务数据。
 
 ## 2. 数据与安全约定
 
@@ -62,7 +64,57 @@
 
 fixture 里的建议销售来源明确标为 `wanzhong_order_readonly_fixture`，只用于调试；生产规则和主数据不得写死在这 6 条示例中。
 
-## 4. Dry-run 命令
+## 4. 私聊图片与 OCR 调试命令
+
+准备一个私聊 OCR profile：
+
+`internal/businessattribution/testdata/ingress-profile.json`
+
+并准备授权的原始 DingTalk callback。调试时可用本地图片替代真实下载：
+
+```bash
+export APP_STATE=.state/business-attribution.json
+export INGRESS_STATE=.state/business-attribution-ingress.json
+export NOW=2026-12-09T01:00:00Z
+
+go run ./cmd/octobus attribution --state "$APP_STATE" --now "$NOW" \
+  ingest \
+  --profile internal/businessattribution/testdata/ingress-profile.json \
+  --ingress-state "$INGRESS_STATE" \
+  --event internal/businessattribution/testdata/private-trigger-event.json
+
+go run ./cmd/octobus attribution --state "$APP_STATE" --now "$NOW" \
+  ingest \
+  --profile internal/businessattribution/testdata/ingress-profile.json \
+  --ingress-state "$INGRESS_STATE" \
+  --event internal/businessattribution/testdata/private-image-event.json \
+  --image internal/businessattribution/testdata/ocr-table.png
+```
+
+真实 DingTalk 图片下载模式：
+
+```bash
+export DINGTALK_CLIENT_ID=...
+export DINGTALK_CLIENT_SECRET=...
+export DINGTALK_ROBOT_CODE=...
+export NOW=2026-12-09T01:00:00Z
+
+go run ./cmd/octobus attribution --state "$APP_STATE" --now "$NOW" \
+  ingest \
+  --profile internal/businessattribution/testdata/ingress-profile.json \
+  --ingress-state "$INGRESS_STATE" \
+  --dingtalk-raw internal/businessattribution/testdata/dingtalk-private-trigger-raw.json
+
+go run ./cmd/octobus attribution --state "$APP_STATE" --now "$NOW" \
+  ingest \
+  --profile internal/businessattribution/testdata/ingress-profile.json \
+  --ingress-state "$INGRESS_STATE" \
+  --dingtalk-raw internal/businessattribution/testdata/dingtalk-private-image-raw.json
+```
+
+不要把 client secret、access token 或 download code 写入 profile、state、日志或审计。真实图片下载只接受 HTTPS；`--image` 仅用于本地调试和测试。
+
+## 5. 业务闭环 Dry-run 命令
 
 ```bash
 export STATE=.state/business-attribution.json
@@ -108,7 +160,7 @@ go run ./cmd/octobus attribution --state "$STATE" \
 
 系统只输出 `final_text`，不会发送。
 
-## 5. 审计与状态
+## 6. 审计与状态
 
 `show --batch ID` 输出结构化批次状态，包含：
 
@@ -126,7 +178,7 @@ go run ./cmd/octobus attribution --state "$STATE" \
   show --batch wang-jiumei-2026-12-09
 ```
 
-## 6. 验证
+## 7. 验证
 
 ```bash
 go test ./internal/businessattribution -cover
@@ -135,4 +187,4 @@ go vet ./internal/businessattribution ./cmd/octobus
 gofmt -l internal/businessattribution cmd/octobus/main.go
 ```
 
-第一期没有启用任何外部写路径，因此不运行真实 dingtalk/DWS/万众联调。待图片引用和 OCR 适配器接入后，再按现有 OctoBus 服务 import / capset 流程做受控集成测试。
+当前不会自动建立 DingTalk Stream 长连接；真实 bridge 把授权 callback 交给 `ingest` 命令即可。外部 DWS 发送、群消息发送、私聊发送和万众写入仍保持禁用，需在明确批准后单独接入。

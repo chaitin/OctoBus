@@ -2,14 +2,17 @@
 
 ## Goal
 
-Implement the deterministic first phase of Wang Jiumei's unassigned-order attribution workflow without enabling real DingTalk reception/sending or Wanzhong/DingTalk business writes.
+Implement Wang Jiumei's private-message/image ingress, image download and OCR, plus the deterministic attribution workflow, without enabling real DingTalk sending or Wanzhong/DingTalk business writes.
 
 ## Architecture
 
 ```text
 authorized OctoBus/OpenClaw DingTalk bridge
         |
-        | narrow inbound adapter (disabled by default)
+        | raw private callback JSON
+        v
+private ingress -> immediate-next-image gate -> DingTalk downloader -> OCR -> table validation
+        |
         v
 ImportInput -> validation -> owner routing -> group-message draft
                                   |
@@ -22,7 +25,7 @@ trusted group reply -> batch binding -> reply state machine
                      manual Shujian reply to Wang
 ```
 
-The core lives in `internal/businessattribution` and is exposed by `octobus attribution`. It persists only local JSON audit state. `DisabledExternalAdapter` is the only external adapter constructed by the first phase.
+The core lives in `internal/businessattribution` and is exposed by `octobus attribution`. It persists only local JSON audit state. Inbound download/OCR is enabled through `octobus attribution ingest`; all outbound adapters remain disabled.
 
 ## Invariants
 
@@ -38,6 +41,8 @@ The core lives in `internal/businessattribution` and is exposed by `octobus attr
 - The Shujian package includes raw manager replies, reply time, per-row result, conflicts, missing rows, and a proposed final text in original sequence order.
 - Confirmation stores the final text only. It never sends it or writes business data.
 
-## Deliberate Gaps
+## Current Integration Boundary
 
-The current upstream checkout does not contain `scripts/openclaw-migration` or `services/openclaw__integration`, so this phase does not modify the existing OpenClaw bridge. The existing bridge must add a narrowly scoped mechanism to forward only the image immediately following the authorized fixed trigger message. Until that is implemented and tested, the inbound adapter remains disabled. See `docs/runbooks/business-attribution.md`.
+The current upstream checkout does not contain the OpenClaw migration bridge, so this repository does not open a DingTalk Stream long connection itself. The existing authorized bridge forwards raw callback JSON to `octobus attribution ingest --dingtalk-raw`; the core then enforces private/sender/conversation allowlists, exact trigger text, next-event adjacency, short TTL and duplicate protection.
+
+The Apple Vision script is a working local OCR provider on macOS. Other OCR engines can implement the same observation JSON protocol. The test profile uses static read-only sales suggestions; production must inject the existing Wanzhong read-only resolver. External message sending and business writes remain deliberately disabled. See `docs/runbooks/business-attribution.md`.

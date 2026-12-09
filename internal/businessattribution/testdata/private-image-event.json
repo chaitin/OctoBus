@@ -1,0 +1,14 @@
+{
+  "event_id": "fixture-image-event",
+  "provider": "dingtalk-stream",
+  "conversation_id": "fixture-private-wang-jiumei",
+  "private": true,
+  "sender_id": "fixture-wang-jiumei",
+  "sender_name": "王珺梅",
+  "message_id": "fixture-image-message",
+  "ordinal": 2,
+  "message_type": "picture",
+  "picture_download_code": "fixture-download-code",
+  "robot_code": "fixture-robot-code",
+  "received_at": "2026-12-09T01:00:02Z"
+}
