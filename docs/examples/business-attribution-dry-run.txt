@@ -1,0 +1,54 @@
+# 示例：导入 6 单、生成群消息、程健仅同意自己的第 1 行、催办一次、生成束箭确认包
+# 所有名称/DingTalk ID 均为 fixture 假数据；没有真实发送或业务写入。
+
+$ go run ./cmd/octobus attribution --state /tmp/attribution.json \
+    --now 2026-12-09T09:00:00+08:00 \
+    import --input internal/businessattribution/testdata/today-six.json
+imported batch wang-jiumei-2026-12-09 (6 rows)
+
+$ go run ./cmd/octobus attribution --state /tmp/attribution.json \
+    --now 2026-12-09T09:00:00+08:00 \
+    generate --batch wang-jiumei-2026-12-09
+【业绩归属待确认｜wang-jiumei-2026-12-09】
+@程健
+1 渗透检查（江苏嘉玖信息科技有限公司）→ 孙奇
+@郑珺
+2 无锋AI测试（浙江众成科技有限公司）→ 程弯
+3 AI无锋测试（浙江海瑞网络科技有限公司）→ 程弯
+4 正源同信自用洞鉴项目（杭州正源同信科技有限公司）→ 田苗苗
+5 无锋AI测试（杭州智顺科技有限公司）→ 王玉哲
+6 智顺百智办公测试（杭州智顺科技有限公司）→ 王玉哲
+无异议回“同意”；有误回“序号+正确归属/分配”，如“5-6给王玉哲70%程弯30%”。
+
+$ go run ./cmd/octobus attribution --state /tmp/attribution.json \
+    --now 2026-12-09T09:00:00+08:00 \
+    reply --message-id sample-reply-cheng \
+    --conversation fixture-group-attribution \
+    --sender-id fixture-user-cheng-jian --sender 程健 --text 同意 \
+    --quote wang-jiumei-2026-12-09-group-v1
+程健: agreed seqs=[1]
+
+$ go run ./cmd/octobus attribution --state /tmp/attribution.json \
+    --now 2026-12-09T09:00:00+08:00 \
+    remind --batch wang-jiumei-2026-12-09
+【业绩归属催办｜wang-jiumei-2026-12-09】
+@郑珺
+2 无锋AI测试（浙江众成科技有限公司）→ 程弯
+3 AI无锋测试（浙江海瑞网络科技有限公司）→ 程弯
+4 正源同信自用洞鉴项目（杭州正源同信科技有限公司）→ 田苗苗
+5 无锋AI测试（杭州智顺科技有限公司）→ 王玉哲
+6 智顺百智办公测试（杭州智顺科技有限公司）→ 王玉哲
+无异议回“同意”；有误回“序号+正确归属/分配”，如“5-6给王玉哲70%程弯30%”。
+
+$ go run ./cmd/octobus attribution --state /tmp/attribution.json \
+    --now 2026-12-09T09:00:00+08:00 \
+    package --batch wang-jiumei-2026-12-09
+6个订单业绩归属确认如下：
+1 渗透检查（江苏嘉玖信息科技有限公司）→ 孙奇
+2 无锋AI测试（浙江众成科技有限公司）→ 待郑珺确认
+3 AI无锋测试（浙江海瑞网络科技有限公司）→ 待郑珺确认
+4 正源同信自用洞鉴项目（杭州正源同信科技有限公司）→ 待郑珺确认
+5 无锋AI测试（杭州智顺科技有限公司）→ 待郑珺确认
+6 智顺百智办公测试（杭州智顺科技有限公司）→ 待郑珺确认
+
+# 该确认包仍不可确认，只用于提前给束箭查看缺失；尚未发送任何消息。

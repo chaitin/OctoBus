@@ -19,6 +19,7 @@ import (
 
 	"octobus/internal/accesslog"
 	"octobus/internal/admin"
+	"octobus/internal/businessattribution"
 	"octobus/internal/cli"
 	"octobus/internal/daemonlog"
 	"octobus/internal/domain"
@@ -52,7 +53,7 @@ func newRootCommand(adminCLI *cli.CLI) *cobra.Command {
 	if adminCLI.AdminAddr == "" {
 		adminCLI.AdminAddr = envDefault("OCTOBUS_ADDR", "127.0.0.1:9000")
 	}
-	return adminCLI.Command(newServeCommand(&adminCLI.AdminAddr))
+	return adminCLI.Command(newServeCommand(&adminCLI.AdminAddr), businessattribution.NewCommand())
 }
 
 func newServeCommand(addr *string) *cobra.Command {

@@ -1,0 +1,105 @@
+{
+  "batch_id": "wang-jiumei-2026-12-09",
+  "source": {
+    "private_conversation_id": "fixture-private-wang-jiumei",
+    "private": true,
+    "sender_id": "fixture-wang-jiumei",
+    "sender_name": "王珺梅",
+    "trigger_message_id": "fixture-msg-trigger-100",
+    "trigger_sequence": 100,
+    "trigger_text": "束箭师傅好，当前有【6】个万众订单未确认业绩归属销售，麻烦方便的时候确认一下，明细见下图",
+    "image_message_id": "fixture-msg-image-101",
+    "image_sequence": 101,
+    "image_ref": "fixture://today-six/detail.jpg",
+    "group_conversation_id": "fixture-group-attribution",
+    "received_at": "2026-12-09T08:30:00+08:00"
+  },
+  "ocr": {
+    "engine": "fixture-only",
+    "image_message_id": "fixture-msg-image-101",
+    "captured_at": "2026-12-09T08:30:02+08:00",
+    "rows": [
+      {
+        "seq": 1,
+        "region": "江苏",
+        "project": "渗透检查",
+        "partner": "江苏嘉玖信息科技有限公司",
+        "confidence": 0.99,
+        "raw_text": "1 渗透检查 江苏嘉玖信息科技有限公司",
+        "suggested_sales": "孙奇",
+        "suggestion_source": "wanzhong_order_readonly_fixture",
+        "suggestion_evidence": "调试样例：今日6单只读订单匹配；生产值必须来自万众只读查询"
+      },
+      {
+        "seq": 2,
+        "region": "浙江",
+        "project": "无锋AI测试",
+        "partner": "浙江众成科技有限公司",
+        "confidence": 0.99,
+        "raw_text": "2 无锋AI测试 浙江众成科技有限公司",
+        "suggested_sales": "程弯",
+        "suggestion_source": "wanzhong_order_readonly_fixture",
+        "suggestion_evidence": "调试样例：今日6单只读订单匹配；生产值必须来自万众只读查询"
+      },
+      {
+        "seq": 3,
+        "region": "浙江",
+        "project": "AI无锋测试",
+        "partner": "浙江海瑞网络科技有限公司",
+        "confidence": 0.99,
+        "raw_text": "3 AI无锋测试 浙江海瑞网络科技有限公司",
+        "suggested_sales": "程弯",
+        "suggestion_source": "wanzhong_order_readonly_fixture",
+        "suggestion_evidence": "调试样例：今日6单只读订单匹配；生产值必须来自万众只读查询"
+      },
+      {
+        "seq": 4,
+        "region": "浙江",
+        "project": "正源同信自用洞鉴项目",
+        "partner": "杭州正源同信科技有限公司",
+        "confidence": 0.99,
+        "raw_text": "4 正源同信自用洞鉴项目 杭州正源同信科技有限公司",
+        "suggested_sales": "田苗苗",
+        "suggestion_source": "wanzhong_order_readonly_fixture",
+        "suggestion_evidence": "调试样例：今日6单只读订单匹配；生产值必须来自万众只读查询"
+      },
+      {
+        "seq": 5,
+        "region": "浙江",
+        "project": "无锋AI测试",
+        "partner": "杭州智顺科技有限公司",
+        "confidence": 0.99,
+        "raw_text": "5 无锋AI测试 杭州智顺科技有限公司",
+        "suggested_sales": "王玉哲",
+        "suggestion_source": "wanzhong_order_readonly_fixture",
+        "suggestion_evidence": "调试样例：今日6单只读订单匹配；生产值必须来自万众只读查询"
+      },
+      {
+        "seq": 6,
+        "region": "浙江",
+        "project": "智顺百智办公测试",
+        "partner": "杭州智顺科技有限公司",
+        "confidence": 0.99,
+        "raw_text": "6 智顺百智办公测试 杭州智顺科技有限公司",
+        "suggested_sales": "王玉哲",
+        "suggestion_source": "wanzhong_order_readonly_fixture",
+        "suggestion_evidence": "调试样例：今日6单只读订单匹配；生产值必须来自万众只读查询"
+      }
+    ]
+  },
+  "partner_master": [
+    {"full_name": "江苏嘉玖信息科技有限公司", "manager": "程健"},
+    {"full_name": "浙江众成科技有限公司", "manager": "郑珺"},
+    {"full_name": "浙江海瑞网络科技有限公司", "manager": "郑珺"},
+    {"full_name": "杭州正源同信科技有限公司", "manager": "郑珺"},
+    {"full_name": "杭州智顺科技有限公司", "manager": "郑珺"}
+  ],
+  "follow_ups": [],
+  "people": [
+    {"name": "程健", "dingtalk_id": "fixture-user-cheng-jian"},
+    {"name": "郑珺", "dingtalk_id": "fixture-user-zheng-jun"},
+    {"name": "吴大俊", "dingtalk_id": "fixture-user-wu-dajun"},
+    {"name": "安金彪", "dingtalk_id": "fixture-user-an-jinbiao", "aliases": ["小智同学"]},
+    {"name": "束箭", "dingtalk_id": "fixture-user-shu-jian"}
+  ]
+}
