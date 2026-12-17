@@ -1,0 +1,12 @@
+{
+  "name": "netapi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "netapi": "bin/netapi.js"
+  },
+  "dependencies": {
+    "@chaitin-ai/octobus-sdk": "^0.6.0"
+  }
+}

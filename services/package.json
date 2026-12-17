@@ -156,7 +156,8 @@
     "kubernetes-api": "bin/kubernetes-api.js",
     "openstack-yoga-2022-1": "bin/openstack-yoga-2022-1.js",
     "zhihu-open-api": "bin/zhihu-open-api.js",
-    "arxiv-api": "bin/arxiv-api.js"
+    "arxiv-api": "bin/arxiv-api.js",
+    "netapi": "bin/netapi.js"
   },
   "files": [
     "bin/huawei-ccm.js",
@@ -464,7 +465,9 @@
     "bin/zhihu-open-api.js",
     "zhihu__open-api",
     "bin/arxiv-api.js",
-    "arxiv__api"
+    "arxiv__api",
+    "bin/netapi.js",
+    "netapi__netapi"
   ],
   "scripts": {
     "validate": "node scripts/validate-service-package.mjs",
