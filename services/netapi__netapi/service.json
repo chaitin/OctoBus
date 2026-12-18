@@ -1,0 +1,41 @@
+{
+  "schema": "chaitin.octobus.service.v1",
+  "name": "netapi",
+  "displayName": "NetAPI",
+  "description": "OctoBus package for the NetAPI JSON API: compromised domain / IP check and Top 1M rank without an API key, domain and reverse IP lookups with an optional API token.",
+  "runtime": {
+    "mode": "long-running"
+  },
+  "proto": {
+    "roots": [
+      "proto"
+    ],
+    "files": [
+      "proto/netapi.proto"
+    ]
+  },
+  "configSchema": "config.schema.json",
+  "secretSchema": "secret.schema.json",
+  "sdk": {
+    "cli": {
+      "commands": {
+        "netapi.v1.NetApiService/CheckCompromised": {
+          "name": "check-compromised",
+          "description": "Check a domain, hostname, URL or IPv4 address against the NetAPI compromised feeds (no API token needed)."
+        },
+        "netapi.v1.NetApiService/GetDomainRank": {
+          "name": "get-domain-rank",
+          "description": "Get the position of a domain in the NetAPI Top 1M (no API token needed)."
+        },
+        "netapi.v1.NetApiService/LookupDomain": {
+          "name": "lookup-domain",
+          "description": "Look up DNS, IP, network, registrar and registration dates of a domain (needs the apiToken secret)."
+        },
+        "netapi.v1.NetApiService/LookupIP": {
+          "name": "lookup-ip",
+          "description": "List the domains hosted on an IPv4 address (needs the apiToken secret)."
+        }
+      }
+    }
+  }
+}

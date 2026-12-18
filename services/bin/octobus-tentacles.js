@@ -625,6 +625,10 @@ const services = {
     entryFile: "../arxiv__api/bin/arxiv-api.js",
     serviceModule: "../arxiv__api/src/service.js",
   },
+  "netapi": {
+    entryFile: "../netapi__netapi/bin/netapi.js",
+    serviceModule: "../netapi__netapi/src/service.js",
+  },
 };
 
 const serviceNames = Object.keys(services);

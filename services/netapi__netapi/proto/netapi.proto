@@ -1,0 +1,142 @@
+syntax = "proto3";
+
+package netapi.v1;
+
+// NetApiService wraps the public NetAPI JSON API (https://netapi.com/help/api/).
+// CheckCompromised and GetDomainRank need no API token. LookupDomain and
+// LookupIP need a NetAPI API token (a free account is enough), configured as
+// the apiToken secret of the instance.
+service NetApiService {
+  // CheckCompromised checks a domain, hostname, URL or IPv4 address against
+  // the NetAPI compromised domain and IP feeds.
+  rpc CheckCompromised(CheckCompromisedRequest) returns (CheckCompromisedResponse);
+  // GetDomainRank returns the position of a domain in the NetAPI Top 1M.
+  rpc GetDomainRank(GetDomainRankRequest) returns (GetDomainRankResponse);
+  // LookupDomain returns DNS, IP, network, registrar and registration data of
+  // a domain. Needs the apiToken secret.
+  rpc LookupDomain(LookupDomainRequest) returns (LookupDomainResponse);
+  // LookupIP returns the domains hosted on an IPv4 address (reverse IP).
+  // Needs the apiToken secret.
+  rpc LookupIP(LookupIPRequest) returns (LookupIPResponse);
+}
+
+message Registrar {
+  int32 id = 1;
+  string name = 2;
+  string brand_name = 3 [json_name = "brandName"];
+  string page = 4;
+}
+
+message Network {
+  uint32 asn = 1;
+  string name = 2;
+}
+
+message CheckCompromisedRequest {
+  // Domain, hostname, URL or IPv4 address.
+  string value = 1;
+}
+
+message CheckCompromisedResponse {
+  string value = 1;
+  // "domain" or "ip".
+  string type = 2;
+  // A domain: in the current list. An IP: seen in the last 48 hours.
+  bool listed_now = 3 [json_name = "listedNow"];
+  // A domain: in the historical list. An IP: seen in the last 30 days.
+  bool listed_ever = 4 [json_name = "listedEver"];
+  // The listed value that matched (a parent domain of a hostname can match).
+  string matched_value = 5 [json_name = "matchedValue"];
+  string first_seen = 6 [json_name = "firstSeen"];
+  string last_seen = 7 [json_name = "lastSeen"];
+  string block_reason = 8 [json_name = "blockReason"];
+  // How a domain got into the list (cert-polska, sinkhole-ns, related-phishing).
+  string threat_type = 9 [json_name = "threatType"];
+  Registrar registrar = 10;
+  string note = 11;
+  string source = 12;
+}
+
+message GetDomainRankRequest {
+  string domain = 1;
+}
+
+message GetDomainRankResponse {
+  string domain = 1;
+  bool in_top_1m = 2 [json_name = "inTop1m"];
+  // 1 = most popular, 0 when the domain is not in the Top 1M.
+  int32 rank = 3;
+  string tld = 4;
+  // Position among the domains of the same TLD, 0 when not in the Top 1M.
+  int32 rank_in_tld = 5 [json_name = "rankInTld"];
+  int32 tld_sites_in_top_1m = 6 [json_name = "tldSitesInTop1m"];
+  string snapshot_date = 7 [json_name = "snapshotDate"];
+}
+
+message DnsProvider {
+  string name = 1;
+  string page = 2;
+  int32 domains = 3;
+}
+
+message LookupDomainRequest {
+  string domain = 1;
+}
+
+message LookupDomainResponse {
+  string domain = 1;
+  string tld = 2;
+  // False when the domain is not in the NetAPI data.
+  bool found = 3;
+  repeated string dns = 4;
+  DnsProvider dns_provider = 5 [json_name = "dnsProvider"];
+  string hostname = 6;
+  string ip = 7;
+  string ip_country = 8 [json_name = "ipCountry"];
+  Network network = 9;
+  // Number of domains on the same IP address.
+  int32 ip_domains = 10 [json_name = "ipDomains"];
+  string registered_on = 11 [json_name = "registeredOn"];
+  string expires_on = 12 [json_name = "expiresOn"];
+  Registrar registrar = 13;
+  string whois_checked_on = 14 [json_name = "whoisCheckedOn"];
+  string last_seen = 15 [json_name = "lastSeen"];
+  bool in_compromised_feed = 16 [json_name = "inCompromisedFeed"];
+  // NetAPI Top 1M position, 0 when the domain is not in the list.
+  int32 top1m_rank = 17 [json_name = "top1mRank"];
+  string note = 18;
+}
+
+message LookupIPRequest {
+  string ip = 1;
+  // Domains per page, 1-1000 (a free account gets the first 100). Default 100.
+  int32 limit = 2;
+  // Page number, starting at 1. Default 1.
+  int32 page = 3;
+}
+
+message IPDomain {
+  string domain = 1;
+  string hostname = 2;
+  repeated string dns = 3;
+  string registrar = 4;
+  string registered_on = 5 [json_name = "registeredOn"];
+  string expires_on = 6 [json_name = "expiresOn"];
+  int32 top1m_rank = 7 [json_name = "top1mRank"];
+  bool in_compromised_feed = 8 [json_name = "inCompromisedFeed"];
+  string last_checked_on = 9 [json_name = "lastCheckedOn"];
+}
+
+message LookupIPResponse {
+  string ip = 1;
+  bool found = 2;
+  int32 total = 3;
+  int32 limit = 4;
+  int32 page = 5;
+  int32 pages = 6;
+  string order = 7;
+  Network network = 8;
+  string country = 9;
+  repeated IPDomain domains = 10;
+  string note = 11;
+}

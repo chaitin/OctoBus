@@ -1,0 +1,10 @@
+{
+  "method": "netapi.v1.NetApiService/CheckCompromised",
+  "request": { "value": "example.com" },
+  "protocols": ["connect", "grpc", "mcp"],
+  "requireBusinessSuccess": true,
+  "requireUpstreamPerProtocol": true,
+  "upstream": {
+    "method": "GET"
+  }
+}
