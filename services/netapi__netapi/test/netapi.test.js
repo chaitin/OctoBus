@@ -286,6 +286,8 @@ test('LookupIP validates ip, limit and page', async () => {
 test('maps NetAPI JSON errors to gRPC codes', async () => {
   const cases = [
     [401, { error: { code: 'invalid_token', message: 'The token is not valid.' } }, 'UNAUTHENTICATED', /invalid_token: The token is not valid\./],
+    [403, { error: { code: 'invalid_token', message: 'Incorrect token' } }, 'UNAUTHENTICATED', /invalid_token: Incorrect token/],
+    [403, { error: { code: 'missing_token' } }, 'UNAUTHENTICATED', /missing_token$/],
     [403, { error: { code: 'plan_too_low', message: 'Plan.' } }, 'PERMISSION_DENIED', /plan_too_low/],
     [404, { error: { code: 'unknown_method' } }, 'NOT_FOUND', /unknown_method$/],
     [429, { error: { code: 'rate_limited', message: 'Too many requests.', retry_after: 60 } }, 'RESOURCE_EXHAUSTED', /retry after 60 s/],
@@ -315,6 +317,21 @@ test('rejects invalid JSON and oversized answers, accepts an empty body', async 
 
   setFetch(async () => response(200, 'x'.repeat((4 << 20) + 1)));
   await expectGrpcError(() => handlers[METHODS.CHECK_COMPROMISED]({ ...ctx(), request: { value: 'example.com' } }), 'UNAVAILABLE', /too large/);
+
+  // A streamed body is cut off at the limit instead of being read in full first.
+  let pulled = 0;
+  const chunk = new Uint8Array(1 << 20).fill(120);
+  setFetch(async () => new Response(new ReadableStream({
+    pull(c) { pulled += 1; if (pulled > 64) { c.close(); return; } c.enqueue(chunk); },
+  }), { status: 200 }));
+  await expectGrpcError(() => handlers[METHODS.CHECK_COMPROMISED]({ ...ctx(), request: { value: 'example.com' } }), 'UNAVAILABLE', /too large/);
+  assert.ok(pulled <= 6, `read ${pulled} MiB before stopping`);
+
+  setFetch(async () => new Response('{}', { status: 200, headers: { 'content-length': String((4 << 20) + 1) } }));
+  await expectGrpcError(() => handlers[METHODS.CHECK_COMPROMISED]({ ...ctx(), request: { value: 'example.com' } }), 'UNAVAILABLE', /too large/);
+
+  setFetch(async () => new Response(JSON.stringify({ value: 'example.com', listed: false }), { status: 200 }));
+  await handlers[METHODS.CHECK_COMPROMISED]({ ...ctx(), request: { value: 'example.com' } });
 
   setFetch(async () => response(200, ''));
   const result = await handlers[METHODS.CHECK_COMPROMISED]({ ...ctx(), request: { value: 'example.com' } });

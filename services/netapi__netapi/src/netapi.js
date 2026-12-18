@@ -145,11 +145,44 @@ const parseJson = (text) => {
   try { return JSON.parse(text); } catch { return undefined; }
 };
 
+const AUTH_ERROR_CODES = new Set(['missing_token', 'invalid_token']);
+
+// Reads the body chunk by chunk and stops as soon as it passes MAX_RESPONSE_BYTES, so an oversized answer
+// never has to fit in memory first.
+const readLimitedText = async (res, controller) => {
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+    controller.abort();
+    throw errorWithCode('UNAVAILABLE', 'NetAPI response is too large');
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = typeof res.text === 'function' ? await res.text() : '';
+    if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES) throw errorWithCode('UNAVAILABLE', 'NetAPI response is too large');
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      controller.abort();
+      throw errorWithCode('UNAVAILABLE', 'NetAPI response is too large');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
+};
+
 const upstreamError = (status, json) => {
   const apiCode = safeText(json?.error?.code) || `http_${status}`;
   const apiMessage = safeText(json?.error?.message);
   const detail = apiMessage ? `${apiCode}: ${apiMessage}` : apiCode;
-  if (status === 401) return errorWithCode('UNAUTHENTICATED', `NetAPI ${detail}`);
+  // NetAPI answers a wrong token with 403 as well as 401, so the error code decides first.
+  if (status === 401 || AUTH_ERROR_CODES.has(apiCode)) return errorWithCode('UNAUTHENTICATED', `NetAPI ${detail}`);
   if (status === 403) return errorWithCode('PERMISSION_DENIED', `NetAPI ${detail}`);
   if (status === 404) return errorWithCode('NOT_FOUND', `NetAPI ${detail}`);
   if (status === 429) {
@@ -175,14 +208,14 @@ const callApi = async (method, params, { bindings, timeoutMs, token }) => {
   let text;
   try {
     res = await fetch(url.toString(), { method: 'GET', headers, signal: controller.signal, redirect: 'error' });
-    text = await res.text();
+    text = await readLimitedText(res, controller);
   } catch (err) {
+    if (err instanceof GrpcError) throw err;
     if (err?.name === 'AbortError') throw errorWithCode('UNAVAILABLE', `NetAPI request timed out after ${timeoutMs} ms`);
     throw errorWithCode('UNAVAILABLE', 'NetAPI request failed');
   } finally {
     clearTimeout(timer);
   }
-  if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES) throw errorWithCode('UNAVAILABLE', 'NetAPI response is too large');
   const json = parseJson(text);
   if (!res.ok) throw upstreamError(res.status, json);
   if (json === undefined) throw errorWithCode('UNKNOWN', 'NetAPI response is not valid JSON');

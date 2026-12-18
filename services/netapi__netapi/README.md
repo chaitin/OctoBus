@@ -31,7 +31,7 @@ NetAPI answers errors as JSON (`{"error": {"code": "...", "message": "..."}}`). 
 | HTTP | gRPC status |
 |------|-------------|
 | 400 | `INVALID_ARGUMENT` |
-| 401 (`missing_token`, `invalid_token`) | `UNAUTHENTICATED` |
+| 401, or 403 with `missing_token` / `invalid_token` | `UNAUTHENTICATED` |
 | 403 (`no_plan`, `plan_too_low`, ...) | `PERMISSION_DENIED` |
 | 404 | `NOT_FOUND` |
 | 429 (`rate_limited`, with `retry_after`) | `RESOURCE_EXHAUSTED` |
