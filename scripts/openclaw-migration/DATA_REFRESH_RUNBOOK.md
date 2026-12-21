@@ -186,3 +186,15 @@ python3 scripts/openclaw-migration/test_scenario_map_workflow.py      # passed�
 2. **等级进度签约日期**：需伙伴运营在周度产出表增加 `签约日期`（或恢复 CRM/商城导出）；否则 `partner-level-progress.csv` 保持手工。
 3. **健康度/等级 trigger**：在伙伴匹配与签约日期补齐并另行评审前，不新增 trigger；即使 service 包内保留健康度方法，也不得绑定到任何 capset 或授予 main/openclaw-systems。
 4. **紧凑镜像脚本**：本次包装器明确保留已有紧凑版本；若后续要让 `sync_plaza.py` 自身避免格式漂移，需要单独评审，不能由周期刷新顺手覆盖。
+
+## 11. 本次生产上线回读（2026-12-21）
+
+- 生产备份：`/Users/shujianda/Desktop/OH-WorkSpace/octobus/.tmp/openclaw-migration/backups/item26-knowledge-20261221-165022/`（含定向回滚清单与上线前后状态）。
+- 知识库发布：`refresh_plaza_knowledge.py sync --json` 成功，runId `20261221T165455700726-23880`；上游 bundle `b731cedee627…`；附件 62→65、可检索文件 30→31、片段 888→910、PDF 页 517→537，`changedFiles=15`、`mirrorConsistent=true`，3 条 staging smoke 全部通过；`verify --json` 返回 0、`issues=[]`。
+- 紧凑镜像脚本在发布前后字节不变（`search_knowledge.py`/`quote_pricing.py`/`compute_sizing.py`）；`scriptDrift` 仅作为格式警告保留。
+- 生产源/镜像哈希一致：`index.json` `e6d497bc78c673f9a231344d162d0f31a017001ba299ca1d12cba6c86c4c9c42`，`sections.jsonl` `dd5c6446b7a00e7c42d04688fa7b07097b758ce078b199f8ece6ee9f5a55bad4`；`sync-meta.json` 与 `latest-sync.json` 已同步修复。
+- 未触碰数据：`partner-health-data.csv` SHA-256 `3100fb486c06591b63535d0930cb1870b0b2fb27ac57166f99bc5aa4199a6b27`，`partner-level-progress.csv` SHA-256 `1f2046c5965d226cfef51304967309cd1be6fc9111d1f7060711ed5b0dd5d2be`，前后一致。
+- 控制面：`partner-data-refresh` service 包 SHA-256 `493bf154a608f6dc30daaad5035e75e857d96576fc8d05a42bfc25990c859201`；`partner-data-refresh-host` 为 `on-demand`，配置仅 `pythonPath`/`timeoutMs`；`openclaw-scheduled-writes` 中该实例 `IncludeAllMethods=false`，唯一方法为 `partner.data_refresh.v1.PartnerDataRefresh/RunPlazaKnowledgeSync`；`RunPartnerHealthRefresh` 未绑定，`openclaw-systems` 无该实例。
+- 调度：仅 `tzz` 新增 `plaza-knowledge-daily-check`（`40 4 * * *`，Asia/Shanghai，`sandbox_policy: new`），提示词固定调用知识库方法；无健康度/等级进度 trigger。
+- 只读验证：capset 知识库方法 `{"dryRun":true}` 返回 `status=noop`、`mirrorConsistent=true`；热池 `tree_digest(skillPaths)`=`2fb6103b421f8f7f2b282fce8bf147f30e5a6c1bb0a0a6ad38fa64b303c7cbe7` 与 `sandbox-pool.json` 一致，新主/热备均健康；在主热沙箱执行真实 `search_knowledge.py` smoke，退出码 0、`status=ok`、返回 3 条 canonical claims。未发送任何群消息或通知。
+- 测试：`test_refresh_partner_health.py` 19 项、`test_refresh_plaza_knowledge.py` 18 项、service `npm test` 7 项、service/package `npm run validate` 通过；定向 `verify.py` 22/22 通过。全量 `verify.py` 103/105，通过项含调度/权限/知识库/热池；仅两项与本次无关的历史失败：QCC key health `healthy=0/18`、生产工作区业务代码预算 `22573` 行高于基线目标 `14710` 行。
