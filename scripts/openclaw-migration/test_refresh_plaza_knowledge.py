@@ -391,6 +391,37 @@ class PlazaRefreshTests(unittest.TestCase):
         self.assertEqual(second["status"], "noop")
         self.assertEqual(self.plaza.snapshot(), after_first)
 
+    def test_full_sync_preserves_existing_compact_mirror_scripts(self) -> None:
+        source_scripts = {
+            "search_knowledge.py": FIXTURE_SEARCH,
+            "quote_pricing.py": "print('{}')\n",
+            "compute_sizing.py": "print('{}')\n",
+        }
+        compact_hashes = {}
+        for name, source in source_scripts.items():
+            (self.paths.kb_root / "03-检索" / name).write_text(source, encoding="utf-8")
+            # The installed mirror uses a compact formatting variant of the source.
+            mirror = self.paths.skill_root / "scripts" / name
+            mirror.write_text("# compact mirror formatting\n" + source, encoding="utf-8")
+            compact_hashes[name] = sha_file(mirror)
+
+        before = rpk.verify_local_state(self.paths.kb_root, self.paths.skill_root)
+        self.assertTrue(before["consistent"], before["issues"])
+        self.assertEqual(set(before["scriptDrift"]), set(rpk.MIRROR_SCRIPTS))
+
+        self.plaza.publish("v2", ["alpha", "beta"])
+        result = rpk._sync_impl(self.paths, dry_run=False, offline=False, sync_timeout=60, lock_timeout=30)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["changed"])
+        self.assertTrue(result["mirrorConsistent"])
+
+        for name, digest in compact_hashes.items():
+            mirror = self.paths.skill_root / "scripts" / name
+            self.assertEqual(sha_file(mirror), digest, f"{name} was overwritten during full sync")
+        after = rpk.verify_local_state(self.paths.kb_root, self.paths.skill_root)
+        self.assertTrue(after["consistent"], after["issues"])
+        self.assertEqual(set(after["scriptDrift"]), set(rpk.MIRROR_SCRIPTS))
+
     def test_staging_failure_does_not_touch_production(self) -> None:
         self.plaza.publish("v2", ["alpha", "beta"])
         before = self.plaza.snapshot()

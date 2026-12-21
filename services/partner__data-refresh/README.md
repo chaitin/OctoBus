@@ -20,4 +20,7 @@ signing date.
 
 `RunPlazaKnowledgeSync` only downloads the SPA HTML+JS bundle when the bundle
 hash changed; full attachment refresh runs in a private staging tree and is
-promoted atomically with rollback on failure.
+promoted atomically with rollback on failure. Existing compact mirror scripts
+are preserved byte-for-byte during a full sync. Production currently binds only
+this knowledge method for `tzz`; `RunPartnerHealthRefresh` remains unbound and
+untriggered until the partner data gaps are resolved.

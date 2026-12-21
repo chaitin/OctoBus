@@ -699,6 +699,20 @@ def _run_search_smoke(skill_root: Path) -> list[dict[str, Any]]:
     return results
 
 
+def _restore_existing_mirror_scripts(stage_skill: Path, prod_skill_root: Path) -> None:
+    """Keep installed compact mirror scripts unchanged in the staged tree.
+
+    ``sync_plaza.py`` copies the larger ``03-检索`` source copies into the
+    mirror during a full sync. Preserve an already-installed mirror script
+    byte-for-byte; a missing mirror script still receives the source copy.
+    """
+    for name in MIRROR_SCRIPTS:
+        source = prod_skill_root / "scripts" / name
+        if source.is_file():
+            destination = stage_skill / "scripts" / name
+            atomic_write(destination, source.read_bytes(), mode=source.stat().st_mode & 0o777)
+
+
 def _build_stage_sync(paths: RefreshPaths, *, offline: bool, timeout: float) -> Path:
     """Run the existing sync_plaza.py inside a private staging tree."""
     state_tmp = paths.state_root / "tmp"
@@ -741,7 +755,8 @@ def _build_stage_sync(paths: RefreshPaths, *, offline: bool, timeout: float) -> 
     if not (stage_kb / "03-检索/index.json").is_file() or not (stage_kb / "03-检索/sections.jsonl").is_file():
         raise RefreshError(EXIT_PROMOTE, "staged sync produced no index/sections")
     _normalize_stage_paths(stage_host, paths.host_root)
-    _apply_metadata_to_stage(stage_host, paths.host_root, include_scripts=True)
+    _restore_existing_mirror_scripts(stage_skill, paths.skill_root)
+    _apply_metadata_to_stage(stage_host, paths.host_root, include_scripts=False)
     return stage_host
 
 
