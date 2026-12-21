@@ -1,0 +1,29 @@
+{
+  "schema": "chaitin.octobus.service.v1",
+  "name": "partner-data-refresh",
+  "displayName": "Partner Data Refresh",
+  "description": "Controlled host-side refresh for single-find partner health data and the Baizhi Office plaza knowledge mirror. Fixed scripts only; RPC requests carry only dryRun.",
+  "runtime": {
+    "mode": "on-demand"
+  },
+  "proto": {
+    "roots": ["proto"],
+    "files": ["proto/partner_data_refresh.proto"]
+  },
+  "configSchema": "config.schema.json",
+  "secretSchema": "secret.schema.json",
+  "sdk": {
+    "cli": {
+      "commands": {
+        "partner.data_refresh.v1.PartnerDataRefresh/RunPartnerHealthRefresh": {
+          "name": "run-partner-health-refresh",
+          "description": "Refresh partner-health-data.csv from the latest published Partner Dashboard weekly batch."
+        },
+        "partner.data_refresh.v1.PartnerDataRefresh/RunPlazaKnowledgeSync": {
+          "name": "run-plaza-knowledge-sync",
+          "description": "Check the Baizhi Office plaza SPA bundle and refresh the knowledge mirror atomically when it changed."
+        }
+      }
+    }
+  }
+}

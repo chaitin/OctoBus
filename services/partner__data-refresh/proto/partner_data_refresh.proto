@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package partner.data_refresh.v1;
+
+// Controlled host-side refresh for single-find partner data.
+// Requests carry only dryRun; scripts, paths and commands are fixed in the
+// host service and never come from the agent or RPC payload.
+service PartnerDataRefresh {
+  rpc RunPartnerHealthRefresh(RunPartnerHealthRefreshRequest) returns (RunPartnerHealthRefreshResponse);
+  rpc RunPlazaKnowledgeSync(RunPlazaKnowledgeSyncRequest) returns (RunPlazaKnowledgeSyncResponse);
+}
+
+message RunPartnerHealthRefreshRequest {
+  bool dry_run = 1 [json_name = "dryRun"];
+}
+
+message RunPartnerHealthRefreshResponse {
+  // ok | noop | blocked | failed
+  string status = 1;
+  bool dry_run = 2 [json_name = "dryRun"];
+  bool changed = 3;
+  string data_date = 4 [json_name = "dataDate"];
+  string batch_id = 5 [json_name = "batchId"];
+  string csv_sha256 = 6 [json_name = "csvSha256"];
+  // blocked_missing_field when the weekly batch has no 签约日期 (level progress is not touched)
+  string level_progress_status = 7 [json_name = "levelProgressStatus"];
+  string level_progress_reason = 8 [json_name = "levelProgressReason"];
+  int32 duration_ms = 9 [json_name = "durationMs"];
+  string error = 10;
+}
+
+message RunPlazaKnowledgeSyncRequest {
+  bool dry_run = 1 [json_name = "dryRun"];
+}
+
+message RunPlazaKnowledgeSyncResponse {
+  // ok | noop | repaired | update_available (dryRun) | failed
+  string status = 1;
+  bool dry_run = 2 [json_name = "dryRun"];
+  bool changed = 3;
+  int32 changed_files = 4 [json_name = "changedFiles"];
+  bool upstream_changed = 5 [json_name = "upstreamChanged"];
+  bool mirror_consistent = 6 [json_name = "mirrorConsistent"];
+  string upstream_bundle_sha256 = 7 [json_name = "upstreamBundleSha256"];
+  int32 duration_ms = 8 [json_name = "durationMs"];
+  string error = 9;
+}

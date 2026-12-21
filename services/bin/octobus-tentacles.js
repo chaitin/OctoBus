@@ -625,6 +625,10 @@ const services = {
     entryFile: "../arxiv__api/bin/arxiv-api.js",
     serviceModule: "../arxiv__api/src/service.js",
   },
+  "partner-data-refresh": {
+    entryFile: "../partner__data-refresh/bin/partner-data-refresh.js",
+    serviceModule: "../partner__data-refresh/src/service.js",
+  },
 };
 
 const serviceNames = Object.keys(services);
