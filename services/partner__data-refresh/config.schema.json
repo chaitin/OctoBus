@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "pythonPath": {
+      "type": "string",
+      "minLength": 1,
+      "default": "/usr/bin/python3",
+      "description": "Python interpreter used to run the two fixed refresh scripts."
+    },
+    "timeoutMs": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 1800000,
+      "default": 900000,
+      "description": "Upper bound for a single fixed refresh script run."
+    }
+  }
+}

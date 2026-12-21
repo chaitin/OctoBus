@@ -1,0 +1,16 @@
+{
+  "name": "partner-data-refresh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "partner-data-refresh": "bin/partner-data-refresh.js"
+  },
+  "dependencies": {
+    "@chaitin-ai/octobus-sdk": "^0.6.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "validate": "octobus-sdk validate --strict"
+  }
+}
